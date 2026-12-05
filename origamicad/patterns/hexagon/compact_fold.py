@@ -31,7 +31,7 @@ from scipy.sparse import csr_matrix
 
 from ...core.clearance import _surface_triangles, _triangle_distance
 from .closure import _lattice
-from .metadata import hex_constraint_plan
+from .metadata import _hex_units, hex_constraint_plan
 from .snap_lines import _quad_links, _unit_quads, fold_with_snapped_panels
 
 
@@ -108,8 +108,8 @@ def clipping_pairs(model, minimum_gap: float = 0.0) -> list[tuple[str, str]]:
     ``minimum_gap``.
     """
     surface_ids = list(model.surfaces)
-    index = {pid: i for i, pid in enumerate(model.point_ids())}
-    points = model.get_coordinate_vector().reshape(-1, 3)
+    index = {pid: i for i, pid in enumerate(model.point_ids)}
+    points = model.coordinates
     corners = [[index[pid] for pid in model._surface_vertices(sid)] for sid in surface_ids]
     vertices = [set(panel) for panel in corners]
     lower = np.array([points[panel].min(axis=0) for panel in corners]) - minimum_gap
@@ -169,9 +169,9 @@ def cargo_rectangle(model, folded: np.ndarray) -> CargoRectangle:
     """
     units, side, rotation, basis, origin, cells, _ = _lattice(model)
     height = side * np.sqrt(3.0) / 2.0
-    index = {pid: i for i, pid in enumerate(model.point_ids())}
+    index = {pid: i for i, pid in enumerate(model.point_ids)}
     points = folded.reshape(-1, 3)[:, :2]
-    flat_xy = model.get_coordinate_vector().reshape(-1, 3)[:, :2]
+    flat_xy = model.coordinates[:, :2]
 
     def flat_center(cell):
         return rotation @ (origin + basis @ np.array(cell, dtype=float) + np.array([0.5 * side, -height]))
@@ -282,8 +282,8 @@ def most_compact_fold(
         raise ValueError("cargo_contact must be 'slide' or 'fixed'.")
     fold = np.deg2rad(180.0 - float(dihedral_deg))
     cosine = float(np.cos(fold))
-    point_ids = model.point_ids()
-    flat = model.get_coordinate_vector().reshape(-1, 3)
+    point_ids = model.point_ids
+    flat = model.coordinates
     xy = {pid: flat[i, :2].copy() for i, pid in enumerate(point_ids)}
     links = _quad_links(model, xy)
     quads = list(links)
@@ -327,7 +327,7 @@ def most_compact_fold(
     if whole_lines:
         pairs = [
             (quad_index[unit_quads[k]], quad_index[unit_quads[k + 3]])
-            for unit_quads in (_unit_quads(model, unit) for unit in model.hex_units)
+            for unit_quads in (_unit_quads(model, unit) for unit in _hex_units(model))
             for k in range(3) if k in unit_quads and k + 3 in unit_quads
         ]
         if pairs:
@@ -462,7 +462,7 @@ def most_compact_fold(
             coordinates = coordinates.reshape(-1, 3).copy()
             coordinates[:, :2] += shift
             coordinates = coordinates.ravel()
-        work.set_coordinate_vector(coordinates)
+        work.coordinate_vector = coordinates
         remaining = clipping_pairs(work, minimum_gap)
         added = False
         for first, second in remaining:
@@ -492,8 +492,4 @@ def most_compact_fold(
 
 def _copy_points(model):
     """A copy of the model that shares topology but owns its coordinates."""
-    import copy
-
-    work = copy.copy(model)
-    work.points = copy.deepcopy(model.points)
-    return work
+    return model._copy_with_own_points()

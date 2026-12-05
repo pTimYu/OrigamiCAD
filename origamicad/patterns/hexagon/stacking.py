@@ -3,21 +3,23 @@
 from __future__ import annotations
 
 from collections.abc import Sequence
-from typing import TYPE_CHECKING, Any, Optional, TypedDict
+from dataclasses import dataclass
+from typing import TYPE_CHECKING, Any, Optional
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 from ..._validation import finite, integer
 from ...core.panel_holes import cut_point_ids, hole_attachments, place_holes
-from .metadata import CreaseKind
+from .metadata import CreaseKind, _hex_units
 
 if TYPE_CHECKING:
     from ...core.cadder import Cadder
     from ...core.two_d_drawer import TwoDDrawer
 
 
-class LayerInterfaceResult(TypedDict):
+@dataclass(frozen=True)
+class LayerInterfaceResult:
     """Adhesive-contact diagnostics for two adjacent stacked layers."""
 
     lower_layer: int
@@ -31,7 +33,8 @@ class LayerInterfaceResult(TypedDict):
     max_interface_error: float
 
 
-class MixedLayerStackResult(TypedDict):
+@dataclass(frozen=True)
+class MixedLayerStackResult:
     """Geometry and diagnostics returned by :func:`stack_mixed_layers`."""
 
     model: Cadder
@@ -43,7 +46,8 @@ class MixedLayerStackResult(TypedDict):
     max_interface_error: float
 
 
-class LayerStackResult(TypedDict):
+@dataclass(frozen=True)
+class LayerStackResult:
     """Geometry and diagnostics returned by :func:`stack_layers`."""
 
     model: Cadder
@@ -57,7 +61,7 @@ def _triangle_surface_ids(
     model: Cadder,
     kind: CreaseKind,
 ) -> set[str]:
-    if not model.hex_units:
+    if not _hex_units(model):
         raise ValueError(
             "No hex-unit metadata found. Build the model with a hexagon "
             "layout function before stacking it."
@@ -65,7 +69,7 @@ def _triangle_surface_ids(
     # The labels were validated when the metadata was built or loaded.
     surface_ids = {
         triangle["surface"]
-        for unit_data in model.hex_units
+        for unit_data in _hex_units(model)
         for triangle in unit_data.get("triangle_kinds", [])
         if triangle["kind"] == kind
     }
@@ -139,11 +143,7 @@ def _panel_model_from_pattern(pattern: TwoDDrawer, include_holes: bool) -> Cadde
     else:
         model.surface_holes = {}
 
-    model.points = {
-        point_id: point
-        for point_id, point in model.points.items()
-        if point_id in kept_points
-    }
+    model._select_points(pid for pid in model.point_ids if pid in kept_points)
     model.lines = {
         line_id: line
         for line_id, line in model.lines.items()
@@ -323,17 +323,17 @@ def _interface_diagnostics(
             )
         )
 
-    return {
-        "lower_layer": lower_index,
-        "upper_layer": upper_index,
-        "contact_kind": contact_kind,
-        "num_lower_surfaces": len(lower_surface_ids),
-        "num_upper_surfaces": len(upper_surface_ids),
-        "num_matched_surfaces": len(matched_errors),
-        "unmatched_upper_surface_ids": unmatched_upper,
-        "adhesive_area": adhesive_area,
-        "max_interface_error": max(matched_errors, default=0.0),
-    }
+    return LayerInterfaceResult(
+        lower_layer=lower_index,
+        upper_layer=upper_index,
+        contact_kind=contact_kind,
+        num_lower_surfaces=len(lower_surface_ids),
+        num_upper_surfaces=len(upper_surface_ids),
+        num_matched_surfaces=len(matched_errors),
+        unmatched_upper_surface_ids=unmatched_upper,
+        adhesive_area=adhesive_area,
+        max_interface_error=max(matched_errors, default=0.0),
+    )
 
 
 def _prepare_layer_models(
@@ -371,14 +371,15 @@ def _prepare_layer_models(
     reference_pattern = layers[reference_layer]
     prepared: dict[int, Cadder] = {}
     if reference_model is None:
-        from .kinematics import solve_kinematics
+        from .kinematics import fold
 
-        reference_model = _panel_model_from_pattern(
-            reference_pattern, include_hole_punches,
+        result = fold(
+            _panel_model_from_pattern(reference_pattern, include_hole_punches),
+            **(solve_options or {}),
         )
-        report = solve_kinematics(reference_model, **(solve_options or {}))["report"]
-        if not report.success:
-            raise RuntimeError(report.message)
+        if not result.report.success:
+            raise RuntimeError(result.report.message)
+        reference_model = result.model
         prepared[id(reference_pattern)] = reference_model
     elif solve_options is not None:
         raise ValueError("solve_options cannot be supplied with reference_model.")
@@ -552,32 +553,29 @@ def stack_mixed_layers(
         unsupported = [
             interface
             for interface in interfaces
-            if interface["unmatched_upper_surface_ids"]
+            if interface.unmatched_upper_surface_ids
         ]
         if unsupported:
             interface = unsupported[0]
             raise ValueError(
                 "Upper layer "
-                f"{interface['upper_layer']} has contact triangles with no "
-                f"matching adhesive surface on layer {interface['lower_layer']}: "
-                f"{interface['unmatched_upper_surface_ids'][:5]}"
+                f"{interface.upper_layer} has contact triangles with no "
+                f"matching adhesive surface on layer {interface.lower_layer}: "
+                f"{interface.unmatched_upper_surface_ids[:5]}"
             )
 
-    return {
-        "model": assembly,
-        "num_layers": len(models),
-        "layer_height": layer_height,
-        "layer_heights": layer_heights,
-        "valley_levels": valley_levels,
-        "interfaces": interfaces,
-        "max_interface_error": max(
-            (
-                interface["max_interface_error"]
-                for interface in interfaces
-            ),
+    return MixedLayerStackResult(
+        model=assembly,
+        num_layers=len(models),
+        layer_height=layer_height,
+        layer_heights=layer_heights,
+        valley_levels=valley_levels,
+        interfaces=interfaces,
+        max_interface_error=max(
+            (interface.max_interface_error for interface in interfaces),
             default=0.0,
         ),
-    }
+    )
 
 
 def stack_layers(
@@ -590,11 +588,11 @@ def stack_layers(
         [model] * integer("num_layers", num_layers, minimum=1),
         tolerance=tolerance,
     )
-    return {
-        "model": mixed_result["model"],
-        "num_layers": mixed_result["num_layers"],
-        "layer_height": mixed_result["layer_height"],
-        "valley_level": mixed_result["valley_levels"][0],
-        "max_interface_error": mixed_result["max_interface_error"],
-    }
+    return LayerStackResult(
+        model=mixed_result.model,
+        num_layers=mixed_result.num_layers,
+        layer_height=mixed_result.layer_height,
+        valley_level=mixed_result.valley_levels[0],
+        max_interface_error=mixed_result.max_interface_error,
+    )
 

@@ -87,7 +87,7 @@ class CompiledConstraints:
 
     def __init__(self, model, constraints=None):
         self.model = model
-        self.point_ids = model.point_ids()
+        self.point_ids = model.point_ids
         point_index = {pid: i for i, pid in enumerate(self.point_ids)}
         self.n_vars = 3 * len(self.point_ids)
         # Per kind: (row, point or coordinate indices, target, initial angle).
@@ -140,7 +140,7 @@ class CompiledConstraints:
         self._structure = None
 
     def _coordinates(self, X):
-        X = np.asarray(self.model.get_coordinate_vector() if X is None else X, dtype=float)
+        X = np.asarray(self.model.coordinate_vector if X is None else X, dtype=float)
         if X.ndim != 1 or X.size != self.n_vars:
             raise ValueError(f"Expected a one-dimensional coordinate vector of size {self.n_vars}.")
         if not np.all(np.isfinite(X)):

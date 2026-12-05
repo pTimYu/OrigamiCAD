@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+from dataclasses import dataclass
 from numbers import Integral
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
@@ -7,11 +8,76 @@ import numpy as np
 
 from ...core._evaluation import CompiledConstraints
 from ...core._tangent import predict_dihedral_tangent
+from ...core.cadder import Constraint
 from ...core.panel_holes import cut_point_ids, panel_only_geometry
-from .metadata import hex_constraint_plan, normalize_hex_creases
+from .metadata import _hex_creases, _hex_units, hex_constraint_plan, normalize_hex_creases
 
 if TYPE_CHECKING:
-    from ...core.cadder import Cadder
+    from ...core.cadder import Cadder, SolveReport
+
+
+@dataclass(frozen=True)
+class ConstraintInfo:
+    """The hexagon constraints set up for a fold."""
+
+    fixed_triangle: str
+    num_dihedral_constraints: int
+    dihedral_constraint_ids: tuple[str, ...]
+    num_skipped_crease_edges: int
+    skipped_crease_edges: list
+    num_shared_crease_references: int
+    shared_crease_references: list
+
+
+@dataclass(frozen=True)
+class HybridInfo:
+    """How the tangent prediction and the final refinement went."""
+
+    requested_steps: int
+    completed_steps: int
+    refinement_nfev: int
+    linear_iterations: int
+    fallback_reason: Optional[str]
+
+
+@dataclass(frozen=True)
+class FoldResult:
+    """Folded model and solver diagnostics."""
+
+    model: Cadder
+    report: SolveReport
+    constraint_info: ConstraintInfo
+    hybrid: HybridInfo
+
+
+@dataclass(frozen=True)
+class KinematicsAnalysis:
+    """Jacobian rank and local mobility at one configuration."""
+
+    rank: int
+    mobility: int
+    num_variables: int
+    num_residuals: int
+
+
+# fold() changes the data of these constraints in place (new targets and
+# heights), so its working copy gets its own copies of them.
+_RETARGETED = ("dihedral_signed_increment", "surface_z_value")
+
+
+def _working_copy(model: Cadder) -> Cadder:
+    """A copy that fold() may change. Unchanged topology stays shared.
+
+    The copy owns its coordinates and its constraint dictionary; only the
+    constraints fold() retargets are copied. Copying the whole model with
+    ``copy.deepcopy`` would take longer than the fold itself.
+    """
+    work = model._copy_with_own_points()
+    work.constraints = {
+        cid: Constraint(c.id, c.kind, dict(c.data)) if c.kind in _RETARGETED else c
+        for cid, c in model.constraints.items()
+    }
+    return work
 
 
 def dihedral_constraint_id(unit_count: int, local_index: int, side: str) -> str:
@@ -42,11 +108,11 @@ class _HexagonKinematics:
         return theta
 
     def _require_hex_units(self) -> None:
-        if not self.hex_units:
+        if not _hex_units(self._model):
             raise ValueError(
                 "No hex-unit metadata found. Build the pattern with "
-                "draw_hex_loops() or build_packaging() before creating "
-                "the Cadder model."
+                "hex_loops(), hex_rectangle(), or add_hex_unit_cell() before "
+                "creating the Cadder model."
             )
 
     def _triangle_metadata(self):
@@ -182,15 +248,15 @@ class _HexagonKinematics:
                 del self.constraints[cid]
 
         dihedral_ids = self._add_dihedral_constraints(fold_amount, plan.crease_entries)
-        return {
-            "fixed_triangle": fixed_triangle_surface_id,
-            "num_dihedral_constraints": len(dihedral_ids),
-            "dihedral_constraint_ids": tuple(dihedral_ids),
-            "num_skipped_crease_edges": len(plan.skipped),
-            "skipped_crease_edges": list(plan.skipped),
-            "num_shared_crease_references": len(plan.shared),
-            "shared_crease_references": list(plan.shared),
-        }
+        return ConstraintInfo(
+            fixed_triangle=fixed_triangle_surface_id,
+            num_dihedral_constraints=len(dihedral_ids),
+            dihedral_constraint_ids=tuple(dihedral_ids),
+            num_skipped_crease_edges=len(plan.skipped),
+            skipped_crease_edges=list(plan.skipped),
+            num_shared_crease_references=len(plan.shared),
+            shared_crease_references=list(plan.shared),
+        )
 
     def _update_dihedral_target(
         self,
@@ -240,8 +306,8 @@ class _HexagonKinematics:
         mountain_height: float,
         valley_height: float = 0.0,
     ) -> np.ndarray:
-        X0 = self.get_coordinate_vector().copy()
-        point_to_index = {pid: i for i, pid in enumerate(self.point_ids())}
+        X0 = self.coordinate_vector.copy()
+        point_to_index = {pid: i for i, pid in enumerate(self.point_ids)}
         proposed_z = {}
 
         triangle_ids, triangle_kinds = self._triangle_metadata()
@@ -279,13 +345,13 @@ class _HexagonKinematics:
         surviving panels for units cut by a cavity), so callers do not need
         to repeat the pattern's ``l`` parameter.
         """
-        if not self.hex_units:
+        if not _hex_units(self._model):
             raise ValueError(
                 "Cannot calculate mountain height without hex-unit metadata."
             )
 
         side_lengths = []
-        for unit_data in self.hex_units:
+        for unit_data in _hex_units(self._model):
             mid_point_ids = list(unit_data.get("mid", []))
             if any(point_id not in self.points for point_id in mid_point_ids):
                 raise ValueError(
@@ -335,13 +401,13 @@ class _HexagonKinematics:
     def _print_metadata_summary(self) -> None:
         print("Hexagon metadata summary")
         print("------------------------")
-        if not self.hex_units:
+        if not _hex_units(self._model):
             print("No hex-unit metadata found.")
             return
 
         normalize_hex_creases(self._model)
         totals = dict.fromkeys(("triangles", "parallelograms", "local_creases"), 0)
-        for unit_data in self.hex_units:
+        for unit_data in _hex_units(self._model):
             counts = {key: len(unit_data.get(key, [])) for key in totals}
             for key, count in counts.items():
                 totals[key] += count
@@ -352,11 +418,11 @@ class _HexagonKinematics:
             )
 
         print("")
-        print(f"Total units:         {len(self.hex_units)}")
+        print(f"Total units:         {len(_hex_units(self._model))}")
         print(f"Triangle references: {totals['triangles']}")
         print(f"Quad references:     {totals['parallelograms']}")
         print(f"Local crease refs:   {totals['local_creases']}")
-        print(f"Physical creases:    {len(self.hex_creases)}")
+        print(f"Physical creases:    {len(_hex_creases(self._model))}")
 
     def _print_dihedral_status(
         self,
@@ -414,7 +480,7 @@ def _panel_vector(name, value, coordinate_indices, full_size, panel_size):
     return value
 
 
-def solve_kinematics(
+def fold(
     model: Cadder,
     final_dihedral: float = 110.0,
     unit: Literal["rad", "deg"] = "deg",
@@ -427,7 +493,7 @@ def solve_kinematics(
     max_nfev: Optional[int] = 5000,
     tol: float = 1e-10,
     residual_warning_tol: float = 1e-5,
-    verbose: bool = True,
+    verbose: bool = False,
     print_metadata_summary: bool = False,
     print_constraint_info: bool = False,
     print_solve_report: bool = False,
@@ -437,8 +503,17 @@ def solve_kinematics(
     x_scale: float | np.ndarray | Literal["jac"] = "jac",
     steps: int = 3,
     linear_solver: Literal["direct", "lsmr"] = "direct",
-) -> dict:
-    """Add hexagon constraints and solve using hybrid tangent/nonlinear steps.
+) -> FoldResult:
+    """Fold a hexagon model to ``final_dihedral`` and return the folded model.
+
+    ``model`` itself is not changed. ``result.model`` is a new model with
+    the folded coordinates and the hexagon constraints; it shares the
+    unchanged topology (lines, surfaces, holes, metadata) with ``model``,
+    so treat that topology as read-only, or work on ``model.copy()``.
+    ``result.report``, ``result.constraint_info``, and ``result.hybrid``
+    describe the solve.
+
+    The fold uses hybrid tangent/nonlinear steps.
 
     ``steps`` is a nonnegative integer, defaulting to 3. Positive values take
     ``steps`` equal tangent increments from the flat 180-degree coordinates
@@ -447,15 +522,15 @@ def solve_kinematics(
     angle from a height guess. If tangent prediction fails, the endpoint solve
     falls back to that guess.
 
-    A solved model can be passed again with a different ``final_dihedral``.
-    Its existing constraints are retargeted instead of being added a second
-    time, and the tangent steps start from the angle the model is currently
-    folded to rather than from 180 degrees. If the hinges of the starting
-    coordinates are not at one common angle, prediction is skipped and
-    ``result["hybrid"]["fallback_reason"]`` says so.
+    A folded model can be folded again: ``fold(result.model, 120.0)``. Its
+    constraints are retargeted instead of being added a second time, and
+    the tangent steps start from the angle that model is folded to rather
+    than from 180 degrees. If the hinges of the starting coordinates are not
+    at one common angle, prediction is skipped and
+    ``result.hybrid.fallback_reason`` says so.
 
     ``valley_z`` is the height the valley panels are pinned to. It need not
-    match the pattern's current height, and a later call with a different
+    match the pattern's current height, and folding again with a different
     value moves the panels there.
 
     Hole contours move with their host panels and add no independent solver
@@ -463,8 +538,8 @@ def solve_kinematics(
     original point order.
 
     Rank and mobility are not calculated. Their SolveReport fields are -1
-    (not computed). Use ``analyze_kinematics(model)`` separately to evaluate
-    them at the solved configuration; that diagnostic does not perform
+    (not computed). Use ``analyze_kinematics(result.model)`` separately to
+    evaluate them at the folded configuration; that diagnostic does not perform
     another solve.
 
     ``linear_solver="direct"`` (the default) uses sparse direct
@@ -481,7 +556,7 @@ def solve_kinematics(
     otherwise the model's current coordinates are used.
 
     ``max_nfev`` (default 5000) is the evaluation budget for final refinement.
-    ``result["hybrid"]`` records requested/completed tangent steps, refinement
+    ``result.hybrid`` records requested/completed tangent steps, refinement
     evaluations, tangent LSMR iterations (zero with the direct solver), and
     any fallback reason. Tangent steps do not consume ``max_nfev``.
 
@@ -502,13 +577,14 @@ def solve_kinematics(
         isinstance(max_nfev, bool) or not isinstance(max_nfev, Integral) or max_nfev < 1
     ):
         raise ValueError("max_nfev must be a positive integer or None.")
+    model = _working_copy(model)
     kinematics = _HexagonKinematics(model)
     theta = kinematics._fold_angle(final_dihedral, unit, "final_dihedral")
 
-    full_size = model.num_variables()
+    full_size = model.num_variables
     with panel_only_geometry(model) as coordinate_indices:
         if coordinate_indices is not None:
-            sizes = (coordinate_indices, full_size, model.num_variables())
+            sizes = (coordinate_indices, full_size, model.num_variables)
             if X0 is not None:
                 X0 = _panel_vector("X0", X0, *sizes)
             if np.ndim(x_scale) > 0:
@@ -532,13 +608,13 @@ def solve_kinematics(
         }
         guess = None
         if steps:
-            driven_ids = constraint_info["dihedral_constraint_ids"]
+            driven_ids = constraint_info.dihedral_constraint_ids
             final_targets = {
                 cid: model.constraints[cid].data["target_increment"] for cid in driven_ids
             }
             start_coordinates = (
                 np.asarray(X0, dtype=float).copy()
-                if X0 is not None else model.get_coordinate_vector().copy()
+                if X0 is not None else model.coordinate_vector.copy()
             )
             # pi for a flat model; the previous angle when re-solving a model
             # that is already folded.
@@ -595,7 +671,7 @@ def solve_kinematics(
 
         if verbose:
             print(
-                f"[solve] target_dihedral={final_dihedral:.3f} {unit}, "
+                f"[fold] target_dihedral={final_dihedral:.3f} {unit}, "
                 f"max_residual={report.max_abs_residual:.3e}, "
                 f"success={report.success}"
             )
@@ -609,17 +685,21 @@ def solve_kinematics(
             print("WARNING: constraints are not sufficiently satisfied.")
 
     if coordinate_indices is not None:
-        report.x = model.get_coordinate_vector()
-    return {"constraint_info": constraint_info, "report": report, "hybrid": hybrid}
+        report.x = model.coordinate_vector.copy()
+    return FoldResult(
+        model=model, report=report, constraint_info=constraint_info,
+        hybrid=HybridInfo(**hybrid),
+    )
 
 
-def analyze_kinematics(model: Cadder, tol: float = 1e-8) -> dict[str, int]:
+def analyze_kinematics(model: Cadder, tol: float = 1e-8) -> KinematicsAnalysis:
     """Calculate rank and local mobility at the model's current configuration.
 
-    Build constraints first, normally by calling ``solve_kinematics``. This
-    explicit diagnostic builds the analytical Jacobian and computes its dense
-    numerical rank, which can require substantial time and memory for large
-    models. ``tol`` is the absolute singular-value cutoff for rank.
+    Pass a folded model, normally ``fold(...).model``, so that the constraints
+    exist. This explicit diagnostic builds the analytical Jacobian and
+    computes its dense numerical rank, which can require substantial time and
+    memory for large models. ``tol`` is the absolute singular-value cutoff
+    for rank.
 
     Return ``rank``, ``mobility``, ``num_variables``, and ``num_residuals``.
     Mobility is the number of variables minus rank. Hole-contour-only points
@@ -632,7 +712,7 @@ def analyze_kinematics(model: Cadder, tol: float = 1e-8) -> dict[str, int]:
         cut_points = cut_point_ids(model)
         jacobian = jacobian[:, [
             3 * index + axis
-            for index, pid in enumerate(model.point_ids()) if pid not in cut_points
+            for index, pid in enumerate(model.point_ids) if pid not in cut_points
             for axis in range(3)
         ]]
 
@@ -641,9 +721,9 @@ def analyze_kinematics(model: Cadder, tol: float = 1e-8) -> dict[str, int]:
         int(np.linalg.matrix_rank(jacobian.toarray(), tol=tol))
         if num_residuals and num_variables else 0
     )
-    return {
-        "rank": rank,
-        "mobility": num_variables - rank,
-        "num_variables": num_variables,
-        "num_residuals": num_residuals,
-    }
+    return KinematicsAnalysis(
+        rank=rank,
+        mobility=num_variables - rank,
+        num_variables=num_variables,
+        num_residuals=num_residuals,
+    )

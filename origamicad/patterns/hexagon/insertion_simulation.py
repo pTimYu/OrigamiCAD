@@ -14,8 +14,9 @@ et al.; holding selected panels while the rest snap follows Almessabi et al.
 from __future__ import annotations
 
 import copy
+from dataclasses import dataclass, replace
 from pathlib import Path
-from typing import Callable, Iterable, Literal, Optional, TypedDict
+from typing import Callable, Iterable, Literal, Optional
 
 import numpy as np
 
@@ -31,9 +32,9 @@ from ...core.topology import boundary_loops, loop_area
 from ...core.two_d_drawer import TwoDDrawer
 from .closure import close_open_pattern
 from .compact_fold import CargoRectangle, cargo_rectangle, most_compact_fold
-from .kinematics import dihedral_constraint_id, solve_kinematics
-from .layout import draw_hex_loops
-from .metadata import iter_local_creases
+from .kinematics import dihedral_constraint_id, fold
+from .layout import hex_loops
+from .metadata import _hex_units, iter_local_creases
 from .snap_lines import fold_with_snapped_panels
 from .stacking import stack_layers
 
@@ -47,7 +48,8 @@ _SIGNED = "dihedral_signed_increment"
 PanelState = Literal["contact", "snap", "partial"]
 
 
-class InsertionPanelState(TypedDict):
+@dataclass(frozen=True)
+class InsertionPanelState:
     """Simulated state of one parallelogram.
 
     ``contact`` panels kept their obtuse creases, ``snap`` panels passed
@@ -62,7 +64,8 @@ class InsertionPanelState(TypedDict):
     adjacent_triangle_ids: tuple[str, ...]
 
 
-class SnapEvent(TypedDict):
+@dataclass(frozen=True)
+class SnapEvent:
     """One change of the set of acute creases during the pressure ramp."""
 
     pressure: float
@@ -73,7 +76,8 @@ class SnapEvent(TypedDict):
     area_after: float
 
 
-class PathPoint(TypedDict):
+@dataclass(frozen=True)
+class PathPoint:
     """One equilibrium of the pressure ramp."""
 
     pressure: float
@@ -84,7 +88,8 @@ class PathPoint(TypedDict):
     num_acute_creases: int
 
 
-class InsertionSimulationResult(TypedDict):
+@dataclass(frozen=True)
+class InsertionSimulationResult:
     """Geometry and diagnostics returned by :func:`simulate_insertion`."""
 
     model: Cadder
@@ -132,12 +137,18 @@ def _angle(name: str, value: float, lower: float, upper: float) -> float:
 
 def _infer_side_length(pattern: TwoDDrawer) -> float:
     """Measure the hexagon side length from the crease pattern."""
+    # Each physical crease once; iter_local_creases also reads older files.
+    edges = {
+        tuple(sorted(crease["edge"]))
+        for unit in _hex_units(pattern)
+        for crease in iter_local_creases(pattern, unit)
+    }
     lengths = [
         float(np.hypot(
-            pattern.points[crease["edge"][1]].x - pattern.points[crease["edge"][0]].x,
-            pattern.points[crease["edge"][1]].y - pattern.points[crease["edge"][0]].y,
+            pattern.points[end].x - pattern.points[start].x,
+            pattern.points[end].y - pattern.points[start].y,
         ))
-        for crease in pattern.hex_creases.values()
+        for start, end in edges
     ]
     if not lengths:
         raise ValueError("The insertion model has no crease metadata.")
@@ -147,7 +158,7 @@ def _infer_side_length(pattern: TwoDDrawer) -> float:
 def _crease_panels(model: Cadder) -> dict[str, tuple[str, str]]:
     """Map each crease constraint ID to its (parallelogram, triangle)."""
     panels: dict[str, tuple[str, str]] = {}
-    for unit in model.hex_units:
+    for unit in _hex_units(model):
         for crease in iter_local_creases(model, unit):
             constraint_id = dihedral_constraint_id(
                 int(unit["count"]), crease["local_index"], crease["side"],
@@ -171,7 +182,7 @@ def cavity_panel_ids(pattern) -> set[str]:
     return an empty set.
     """
     xy = {pid: (point.x, point.y) for pid, point in pattern.points.items()}
-    void_points = [set(unit["mid"]) for unit in pattern.hex_units if len(unit["mid"]) == 6]
+    void_points = [set(unit["mid"]) for unit in _hex_units(pattern) if len(unit["mid"]) == 6]
     cavity_edges = set()
     for loop in boundary_loops(pattern, xy):
         if loop_area(loop, xy) > 0 or set(loop) in void_points:
@@ -196,9 +207,9 @@ def _held_panels(pattern: TwoDDrawer, held) -> set[str]:
         panels = cavity_panel_ids(pattern)
         if panels:
             return panels
-        inner = min(pattern.hex_units, key=lambda unit: int(unit["count"]))
+        inner = min(_hex_units(pattern), key=lambda unit: int(unit["count"]))
         return set(inner["parallelograms"])
-    units = {int(unit["count"]): unit for unit in pattern.hex_units}
+    units = {int(unit["count"]): unit for unit in _hex_units(pattern)}
     panels = set()
     for item in held:
         if isinstance(item, str):
@@ -267,9 +278,9 @@ def _build_mechanics(
 
     xy = {pid: (point.x, point.y) for pid, point in pattern.points.items()}
     outer = max(boundary_loops(pattern, xy), key=lambda loop: loop_area(loop, xy))
-    index = {pid: i for i, pid in enumerate(model.point_ids())}
-    start = model.get_coordinate_vector()
-    area = AreaPotential([index[pid] for pid in outer], model.num_variables(), start)
+    index = {pid: i for i, pid in enumerate(model.point_ids)}
+    start = model.coordinate_vector.copy()
+    area = AreaPotential([index[pid] for pid in outer], model.num_variables, start)
     potentials = []
     if contact_distance > 0:
         potentials.append(ContactBarrier(
@@ -297,19 +308,19 @@ def _panel_states(crease_ids, crease_panels, angles, held_panels, pattern):
     states: dict[str, InsertionPanelState] = {}
     for quad, values in sorted(quad_angles.items()):
         acute = [value < 90.0 for value in values]
-        states[quad] = {
-            "surface_id": quad,
-            "state": "snap" if all(acute) else "partial" if any(acute) else "contact",
-            "held": quad in held_panels,
-            "dihedrals_deg": tuple(values),
-            "adjacent_triangle_ids": tuple(sorted(quad_triangles[quad])),
-        }
+        states[quad] = InsertionPanelState(
+            surface_id=quad,
+            state="snap" if all(acute) else "partial" if any(acute) else "contact",
+            held=quad in held_panels,
+            dihedrals_deg=tuple(values),
+            adjacent_triangle_ids=tuple(sorted(quad_triangles[quad])),
+        )
     return states
 
 
 def _supplied_half(ring, model, pattern, closure, num_layers, geometry_tolerance):
     """Cut the caller's half out of a simulated closed ring."""
-    solved = ring["model"]
+    solved = ring.model
     attachments = hole_attachments(model)
     for point_id in closure.pattern.points:
         if point_id not in model.points:
@@ -321,43 +332,43 @@ def _supplied_half(ring, model, pattern, closure, num_layers, geometry_tolerance
     place_holes(model, attachments)
 
     panel_states = {
-        sid: state for sid, state in ring["panel_states"].items() if sid in model.surfaces
+        sid: state for sid, state in ring.panel_states.items() if sid in model.surfaces
     }
     minimum_gap, closest_pair, _ = minimum_panel_clearance(model)
     try:
         stack = stack_layers(
             model, num_layers=num_layers,
-            tolerance=geometry_tolerance * max(1.0, ring["side_length"]),
+            tolerance=geometry_tolerance * max(1.0, ring.side_length),
         )
-        assembly = stack["model"]
-        layer_height, interface_error = stack["layer_height"], stack["max_interface_error"]
+        assembly = stack.model
+        layer_height, interface_error = stack.layer_height, stack.max_interface_error
     except ValueError:
         assembly = layer_height = interface_error = None
-    return {
-        **ring,
-        "model": model,
-        "assembly": assembly,
-        "pattern": pattern,
-        "layer_height": layer_height,
-        "max_interface_error": interface_error,
-        "minimum_panel_gap": minimum_gap,
-        "closest_panel_pair": closest_pair,
-        "panel_states": panel_states,
-        "contact_panel_ids": frozenset(
-            sid for sid, panel in panel_states.items() if panel["state"] == "contact"
+    return replace(
+        ring,
+        model=model,
+        assembly=assembly,
+        pattern=pattern,
+        layer_height=layer_height,
+        max_interface_error=interface_error,
+        minimum_panel_gap=minimum_gap,
+        closest_panel_pair=closest_pair,
+        panel_states=panel_states,
+        contact_panel_ids=frozenset(
+            sid for sid, panel in panel_states.items() if panel.state == "contact"
         ),
-        "snap_panel_ids": frozenset(
-            sid for sid, panel in panel_states.items() if panel["state"] == "snap"
+        snap_panel_ids=frozenset(
+            sid for sid, panel in panel_states.items() if panel.state == "snap"
         ),
-        "held_panel_ids": frozenset(
-            sid for sid in ring["held_panel_ids"] if sid in model.surfaces
+        held_panel_ids=frozenset(
+            sid for sid in ring.held_panel_ids if sid in model.surfaces
         ),
-        "crease_assignment_by_edge": {
-            edge: state for edge, state in ring["crease_assignment_by_edge"].items()
+        crease_assignment_by_edge={
+            edge: state for edge, state in ring.crease_assignment_by_edge.items()
             if edge[0] in model.points and edge[1] in model.points
         },
-        "closed_model": solved,
-    }
+        closed_model=solved,
+    )
 
 
 def simulate_insertion(
@@ -441,7 +452,7 @@ def simulate_insertion(
     further change. It always stops once a panel is strained beyond
     ``strain_limit``, where the nearly rigid panels of this model stop being
     meaningful. The returned state is the equilibrium right after the last
-    snap; ``result["snap_events"]`` lists every snap on the way.
+    snap; ``result.snap_events`` lists every snap on the way.
 
     If ``model`` is supplied it must be a flat ``Cadder`` built from a hexagon
     pattern; it is used as a template and left unmodified. Otherwise a loop
@@ -451,11 +462,11 @@ def simulate_insertion(
     boundary to press on. With ``close_open_side`` (``"auto"`` by default) it
     is completed by the same lattice continued over its 180-degree rotation,
     the closed ring is simulated, and the supplied half is returned with the
-    ring in ``result["closed_model"]``. ``held`` and ``constraints`` then
+    ring in ``result.closed_model``. ``held`` and ``constraints`` then
     refer to the ring, in which the supplied panels keep their IDs. ``True``
     raises if the pattern cannot be closed this way.
 
-    When the snapped state is an exact rigid folding, ``result["model"]``
+    When the snapped state is an exact rigid folding, ``result.model``
     holds that exact geometry and ``rigid_compatible`` is true. Otherwise the
     panels are held in a strained state by contact; the model then holds the
     elastic equilibrium and ``max_panel_strain`` reports its largest strain.
@@ -477,11 +488,10 @@ def simulate_insertion(
         num_loops = integer(
             "num_loops", DEFAULT_NUM_LOOPS if num_loops is None else num_loops, minimum=1,
         )
-        pattern = TwoDDrawer(unit="mm", point_tol=1e-6)
-        draw_hex_loops(pattern, n=num_loops, start_point=(0.0, 0.0), l=side_length)
+        pattern = hex_loops(n=num_loops, l=side_length)
         model = Cadder.from_drawer(pattern)
     else:
-        if not model.hex_units:
+        if not _hex_units(model):
             raise ValueError(
                 "The insertion model must contain hex-unit metadata. Build it "
                 "with a hexagon layout function before calling simulate_insertion()."
@@ -549,9 +559,10 @@ def simulate_insertion(
         )
     held_panels = _held_panels(pattern, held)
 
+    # fold() keeps the hole contours on their panels itself.
+    model = fold(model, final_dihedral=contact_deg).model
     with panel_only_geometry(model):
-        solve_kinematics(model, final_dihedral=contact_deg, verbose=False)
-        folded = model.get_coordinate_vector()
+        folded = model.coordinate_vector.copy()
         kinematic_ids = set(model.constraints)
         if constraints is not None:
             constraints(model)
@@ -611,20 +622,20 @@ def simulate_insertion(
             final_index = index
             old = _panel_states(crease_ids, crease_panels, dihedrals(before.x), held_panels, pattern)
             new = _panel_states(crease_ids, crease_panels, dihedrals(after.x), held_panels, pattern)
-            events.append({
-                "pressure": after.load,
-                "snapped_panel_ids": tuple(sorted(
-                    q for q in new if new[q]["state"] == "snap" and old[q]["state"] != "snap"
+            events.append(SnapEvent(
+                pressure=after.load,
+                snapped_panel_ids=tuple(sorted(
+                    q for q in new if new[q].state == "snap" and old[q].state != "snap"
                 )),
-                "released_panel_ids": tuple(sorted(
-                    q for q in new if old[q]["state"] == "snap" and new[q]["state"] != "snap"
+                released_panel_ids=tuple(sorted(
+                    q for q in new if old[q].state == "snap" and new[q].state != "snap"
                 )),
-                "energy_released": float(
+                energy_released=float(
                     mechanics.energy(before.x, after.load) - after.energy
                 ),
-                "area_before": area.value(before.x),
-                "area_after": area.value(after.x),
-            })
+                area_before=area.value(before.x),
+                area_after=area.value(after.x),
+            ))
         final = path.steps[final_index] if events else path.final
         angles = dihedrals(final.x)
         panel_states = _panel_states(crease_ids, crease_panels, angles, held_panels, pattern)
@@ -644,7 +655,7 @@ def simulate_insertion(
         # The state is an exact rigid folding when every crease already sits
         # near the held angle or its supplement and the rigid solver reaches
         # those angles from here without clipping.
-        model.set_coordinate_vector(final.x)
+        model.coordinate_vector = final.x
         rigid_compatible = False
         nearest = np.where(angles < 90.0, 180.0 - contact_deg, contact_deg)
         if events and float(np.max(np.abs(angles - nearest))) <= 10.0:
@@ -658,9 +669,9 @@ def simulate_insertion(
             try:
                 report = model.solve(X0=final.x, update_model=False, tol=1e-12, max_nfev=2000)
                 if report.max_abs_residual <= 1e-7:
-                    model.set_coordinate_vector(report.x)
-                    if minimum_panel_clearance(model)[2]:
-                        model.set_coordinate_vector(final.x)
+                    model.coordinate_vector = report.x
+                    if minimum_panel_clearance(model).clipping:
+                        model.coordinate_vector = final.x
                     else:
                         rigid_compatible = True
                         angles = dihedrals(report.x)
@@ -680,8 +691,8 @@ def simulate_insertion(
     contact_detected = bool(events) and min(minimum_gap, barrier_gap) <= contact_tolerance
     try:
         stack = stack_layers(model, num_layers=num_layers, tolerance=length_tolerance)
-        assembly = stack["model"]
-        layer_height, interface_error = stack["layer_height"], stack["max_interface_error"]
+        assembly = stack.model
+        layer_height, interface_error = stack.layer_height, stack.max_interface_error
     except ValueError:
         # Layers only stack when all mountain triangles share one height.
         assembly = layer_height = interface_error = None
@@ -698,58 +709,58 @@ def simulate_insertion(
         reason += " Panels intersect in the returned state."
 
     snap_deg = 180.0 - contact_deg
-    return {
-        "model": model,
-        "assembly": assembly,
-        "pattern": pattern,
-        "status": status,
-        "reason": reason,
-        "contact_dihedral_deg": contact_deg,
-        "snap_dihedral_deg": snap_deg,
-        "num_layers": num_layers,
-        "side_length": side_length,
-        "layer_height": layer_height,
-        "max_interface_error": interface_error,
-        "final_pressure": final.load,
-        "highest_pressure": path.final.load,
-        "stop_reason": path.stop_reason,
-        "snap_events": events,
-        "path": [
-            {
-                "pressure": step.load,
-                "energy": step.energy,
-                "elastic_energy": step.elastic_energy,
-                "area": step.load_potential,
-                "lowest_eigenvalue": step.lowest_eigenvalue,
-                "num_acute_creases": int(sum(step.signature)),
-            }
+    return InsertionSimulationResult(
+        model=model,
+        assembly=assembly,
+        pattern=pattern,
+        status=status,
+        reason=reason,
+        contact_dihedral_deg=contact_deg,
+        snap_dihedral_deg=snap_deg,
+        num_layers=num_layers,
+        side_length=side_length,
+        layer_height=layer_height,
+        max_interface_error=interface_error,
+        final_pressure=final.load,
+        highest_pressure=path.final.load,
+        stop_reason=path.stop_reason,
+        snap_events=events,
+        path=[
+            PathPoint(
+                pressure=step.load,
+                energy=step.energy,
+                elastic_energy=step.elastic_energy,
+                area=step.load_potential,
+                lowest_eigenvalue=step.lowest_eigenvalue,
+                num_acute_creases=int(sum(step.signature)),
+            )
             for step in path.steps
         ],
-        "rigid_compatible": rigid_compatible,
-        "max_panel_strain": max_strain,
-        "stable_without_load": stable_without_load,
-        "minimum_panel_gap": minimum_gap,
-        "closest_panel_pair": closest_pair,
-        "contact_detected": contact_detected,
-        "panel_states": panel_states,
-        "contact_panel_ids": frozenset(
-            sid for sid, panel in panel_states.items() if panel["state"] == "contact"
+        rigid_compatible=rigid_compatible,
+        max_panel_strain=max_strain,
+        stable_without_load=stable_without_load,
+        minimum_panel_gap=minimum_gap,
+        closest_panel_pair=closest_pair,
+        contact_detected=contact_detected,
+        panel_states=panel_states,
+        contact_panel_ids=frozenset(
+            sid for sid, panel in panel_states.items() if panel.state == "contact"
         ),
-        "snap_panel_ids": frozenset(
-            sid for sid, panel in panel_states.items() if panel["state"] == "snap"
+        snap_panel_ids=frozenset(
+            sid for sid, panel in panel_states.items() if panel.state == "snap"
         ),
-        "held_panel_ids": frozenset(held_panels),
-        "crease_assignment_by_edge": {
+        held_panel_ids=frozenset(held_panels),
+        crease_assignment_by_edge={
             _canonical_edge(
                 model.constraints[cid].data["edge_start"],
                 model.constraints[cid].data["edge_end"],
             ): "snap" if angle < 90.0 else "contact"
             for cid, angle in zip(crease_ids, angles)
         },
-        "closed_model": None,
-        "method": "pressure",
-        "cargo": None,
-    }
+        closed_model=None,
+        method="pressure",
+        cargo=None,
+    )
 
 
 def _compact_insertion(
@@ -768,7 +779,7 @@ def _compact_insertion(
                 # No rectangular cavity: hold the innermost panels instead.
                 cargo = None
         quads = {
-            crease["quad"] for unit in model.hex_units
+            crease["quad"] for unit in _hex_units(model)
             for crease in iter_local_creases(model, unit)
         }
         held_panels = set() if cargo is not None else _held_panels(pattern, held) & quads
@@ -776,30 +787,38 @@ def _compact_insertion(
             model, contact_deg, held=held_panels, cargo=cargo,
             cargo_contact=cargo_contact, whole_lines=whole_lines,
         )
-        model.set_coordinate_vector(fold.coordinates)
+        model.coordinate_vector = fold.coordinates
 
     snap_deg = 180.0 - contact_deg
-    panel_states: dict[str, InsertionPanelState] = {}
+    panel_angles: dict[str, list[float]] = {}
+    panel_triangles: dict[str, list[str]] = {}
     assignment: dict[tuple[str, str], str] = {}
-    for unit in model.hex_units:
+    for unit in _hex_units(model):
         for crease in iter_local_creases(model, unit):
             quad = crease["quad"]
             state = "snap" if quad in fold.snapped else "contact"
-            angle = snap_deg if quad in fold.snapped else contact_deg
             assignment[_canonical_edge(*crease["edge"])] = state
-            panel = panel_states.setdefault(quad, {
-                "surface_id": quad, "state": state, "held": quad in held_panels,
-                "dihedrals_deg": (), "adjacent_triangle_ids": (),
-            })
-            if crease["triangle"] not in panel["adjacent_triangle_ids"]:
-                panel["dihedrals_deg"] += (angle,)
-                panel["adjacent_triangle_ids"] += (crease["triangle"],)
+            triangles = panel_triangles.setdefault(quad, [])
+            angles = panel_angles.setdefault(quad, [])
+            if crease["triangle"] not in triangles:
+                angles.append(snap_deg if quad in fold.snapped else contact_deg)
+                triangles.append(crease["triangle"])
+    panel_states = {
+        quad: InsertionPanelState(
+            surface_id=quad,
+            state="snap" if quad in fold.snapped else "contact",
+            held=quad in held_panels,
+            dihedrals_deg=tuple(panel_angles[quad]),
+            adjacent_triangle_ids=tuple(triangles),
+        )
+        for quad, triangles in panel_triangles.items()
+    }
 
     minimum_gap, closest_pair, clipping = minimum_panel_clearance(model)
     try:
         stack = stack_layers(model, num_layers=num_layers, tolerance=length_tolerance)
-        assembly = stack["model"]
-        layer_height, interface_error = stack["layer_height"], stack["max_interface_error"]
+        assembly = stack.model
+        layer_height, interface_error = stack.layer_height, stack.max_interface_error
     except ValueError:
         assembly = layer_height = interface_error = None
     contact_detected = minimum_gap <= contact_tolerance
@@ -814,48 +833,48 @@ def _compact_insertion(
         reason += " Panels intersect in the returned state."
     if fold.cargo_overlap > length_tolerance:
         reason += f" The structure reaches {fold.cargo_overlap:.3g} into the cargo."
-    return {
-        "model": model,
-        "assembly": assembly,
-        "pattern": pattern,
-        "status": status,
-        "reason": reason,
-        "contact_dihedral_deg": contact_deg,
-        "snap_dihedral_deg": snap_deg,
-        "num_layers": num_layers,
-        "side_length": side_length,
-        "layer_height": layer_height,
-        "max_interface_error": interface_error,
-        "final_pressure": 0.0,
-        "highest_pressure": 0.0,
-        "stop_reason": (
+    return InsertionSimulationResult(
+        model=model,
+        assembly=assembly,
+        pattern=pattern,
+        status=status,
+        reason=reason,
+        contact_dihedral_deg=contact_deg,
+        snap_dihedral_deg=snap_deg,
+        num_layers=num_layers,
+        side_length=side_length,
+        layer_height=layer_height,
+        max_interface_error=interface_error,
+        final_pressure=0.0,
+        highest_pressure=0.0,
+        stop_reason=(
             f"Solved in {fold.rounds} rounds; "
             f"{fold.excluded_combinations} clipping combinations excluded."
         ),
-        "snap_events": [],
-        "path": [],
-        "rigid_compatible": True,
-        "max_panel_strain": 0.0,
-        "stable_without_load": None,
-        "minimum_panel_gap": minimum_gap,
-        "closest_panel_pair": closest_pair,
-        "contact_detected": contact_detected,
-        "panel_states": panel_states,
-        "contact_panel_ids": frozenset(
-            sid for sid, panel in panel_states.items() if panel["state"] == "contact"
+        snap_events=[],
+        path=[],
+        rigid_compatible=True,
+        max_panel_strain=0.0,
+        stable_without_load=None,
+        minimum_panel_gap=minimum_gap,
+        closest_panel_pair=closest_pair,
+        contact_detected=contact_detected,
+        panel_states=panel_states,
+        contact_panel_ids=frozenset(
+            sid for sid, panel in panel_states.items() if panel.state == "contact"
         ),
-        "snap_panel_ids": frozenset(fold.snapped),
-        "held_panel_ids": frozenset(held_panels),
-        "crease_assignment_by_edge": assignment,
-        "closed_model": None,
-        "method": "compact",
-        "cargo": cargo,
-    }
+        snap_panel_ids=frozenset(fold.snapped),
+        held_panel_ids=frozenset(held_panels),
+        crease_assignment_by_edge=assignment,
+        closed_model=None,
+        method="compact",
+        cargo=cargo,
+    )
 
 
 def print_insertion_report(result: InsertionSimulationResult) -> None:
     """Print the simulated state, the snap events, and the panel angles."""
-    unit = result["model"].unit
+    unit = result.model.unit
     title = "Snap-through insertion simulation"
     print(title)
     print("-" * len(title))
@@ -864,50 +883,50 @@ def print_insertion_report(result: InsertionSimulationResult) -> None:
         return "-" if value is None else form.format(value)
 
     counts = {state: 0 for state in ("contact", "snap", "partial")}
-    for panel in result["panel_states"].values():
-        counts[panel["state"]] += 1
+    for panel in result.panel_states.values():
+        counts[panel.state] += 1
     for label, value in (
-        ("Status", result["status"]),
-        ("Reason", result["reason"]),
-        ("Held / nominal snap dihedral", f"{result['contact_dihedral_deg']:.3f} / "
-                                         f"{result['snap_dihedral_deg']:.3f} deg"),
+        ("Status", result.status),
+        ("Reason", result.reason),
+        ("Held / nominal snap dihedral", f"{result.contact_dihedral_deg:.3f} / "
+                                         f"{result.snap_dihedral_deg:.3f} deg"),
         ("Panels contact / snap / partial", f"{counts['contact']} / {counts['snap']} / "
                                             f"{counts['partial']}"),
-        ("Held panels", len(result["held_panel_ids"])),
-        ("Method", result["method"]),
-        ("Cargo size", "-" if result["cargo"] is None else " x ".join(
+        ("Held panels", len(result.held_panel_ids)),
+        ("Method", result.method),
+        ("Cargo size", "-" if result.cargo is None else " x ".join(
             "open" if not np.isfinite(size) else f"{size:.3f}"
-            for size in result["cargo"].high - result["cargo"].low
+            for size in result.cargo.high - result.cargo.low
         )),
-        ("Pressure at returned state", f"{result['final_pressure']:.6g}"),
-        ("Highest pressure applied", f"{result['highest_pressure']:.6g}"),
-        ("Search or ramp ended", result["stop_reason"]),
-        ("Exact rigid folding", "yes" if result["rigid_compatible"] else "no"),
-        ("Largest panel strain", f"{result['max_panel_strain']:.3%}"),
-        ("Stays snapped without load", optional(result["stable_without_load"], "{}")),
-        ("Panel contact reached", "yes" if result["contact_detected"] else "no"),
-        ("Minimum non-adjacent gap", f"{result['minimum_panel_gap']:.6e} {unit}"),
-        ("Closest panel pair", result["closest_panel_pair"]),
-        ("Stacked layers", result["num_layers"]),
-        ("Layer height", optional(result["layer_height"], "{:.6f} " + unit)),
+        ("Pressure at returned state", f"{result.final_pressure:.6g}"),
+        ("Highest pressure applied", f"{result.highest_pressure:.6g}"),
+        ("Search or ramp ended", result.stop_reason),
+        ("Exact rigid folding", "yes" if result.rigid_compatible else "no"),
+        ("Largest panel strain", f"{result.max_panel_strain:.3%}"),
+        ("Stays snapped without load", optional(result.stable_without_load, "{}")),
+        ("Panel contact reached", "yes" if result.contact_detected else "no"),
+        ("Minimum non-adjacent gap", f"{result.minimum_panel_gap:.6e} {unit}"),
+        ("Closest panel pair", result.closest_panel_pair),
+        ("Stacked layers", result.num_layers),
+        ("Layer height", optional(result.layer_height, "{:.6f} " + unit)),
     ):
         print(f"{label + ':':34s}{value}")
 
     print("")
     print(f"{'pressure':>12s} {'snapped':>8s} {'released':>9s} {'energy released':>16s} {'area':>22s}")
-    for event in result["snap_events"]:
+    for event in result.snap_events:
         print(
-            f"{event['pressure']:12.6g} {len(event['snapped_panel_ids']):8d} "
-            f"{len(event['released_panel_ids']):9d} {event['energy_released']:16.6g} "
-            f"{event['area_before']:10.1f} -> {event['area_after']:8.1f}"
+            f"{event.pressure:12.6g} {len(event.snapped_panel_ids):8d} "
+            f"{len(event.released_panel_ids):9d} {event.energy_released:16.6g} "
+            f"{event.area_before:10.1f} -> {event.area_after:8.1f}"
         )
 
     print("")
     print(f"{'state':>10s} {'creases':>8s} {'mean':>10s} {'min':>10s} {'max':>10s}   [deg]")
     for state in ("contact", "snap"):
         angles = [
-            angle for panel in result["panel_states"].values()
-            for angle in panel["dihedrals_deg"]
+            angle for panel in result.panel_states.values()
+            for angle in panel.dihedrals_deg
             if (angle < 90.0) == (state == "snap")
         ]
         if angles:
@@ -946,8 +965,8 @@ def draw_insertion_simulation(
     from matplotlib.collections import PolyCollection
     from matplotlib.patches import Patch
 
-    layer = result["model"]
-    inner_surfaces = result["held_panel_ids"]
+    layer = result.model
+    inner_surfaces = result.held_panel_ids
     panel_edge = "#566568"
     # State -> (panel face color, crease color, crease line width).
     styles = {
@@ -966,8 +985,8 @@ def draw_insertion_simulation(
         )
         if surface_id in inner_surfaces:
             face_color, alpha = "#c7d9dc", 0.82
-        elif surface_id in result["panel_states"]:
-            face_color = styles[result["panel_states"][surface_id]["state"]][0]
+        elif surface_id in result.panel_states:
+            face_color = styles[result.panel_states[surface_id].state][0]
             alpha = 0.90
         else:
             face_color, alpha = triangle_color, 0.78
@@ -990,7 +1009,7 @@ def draw_insertion_simulation(
 
     for line_id in layer.lines:
         start_id, end_id, _ = layer._line_info(line_id)
-        assignment = result["crease_assignment_by_edge"].get(
+        assignment = result.crease_assignment_by_edge.get(
             _canonical_edge(start_id, end_id)
         )
         if assignment is None:
@@ -1010,7 +1029,7 @@ def draw_insertion_simulation(
         [layer.point_array(point_id)[:2] for point_id in layer.points], dtype=float,
     )
     xy_min, xy_max = np.min(points_xy, axis=0), np.max(points_xy, axis=0)
-    cargo = result.get("cargo")
+    cargo = result.cargo
     if cargo is not None:
         normal = np.array([-cargo.axis[1], cargo.axis[0]])
         along = cargo.coordinates(points_xy)
@@ -1065,12 +1084,12 @@ def draw_insertion_stack_3d(
     from matplotlib.patches import Patch
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection
 
-    assembly = result["assembly"]
+    assembly = result.assembly
     if assembly is None:
         raise ValueError(
             "This state cannot be stacked: its mountain triangles do not share one height."
         )
-    num_layers = result["num_layers"]
+    num_layers = result.num_layers
     layer_colors = ("#75858b", "#9fbcc2", "#67aeb7", "#25c5aa")
     if num_layers > len(layer_colors):
         layer_colors = tuple(

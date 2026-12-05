@@ -79,7 +79,7 @@ def predict_dihedral_tangent(
     """
     try:
         angles = np.asarray(list(angles_rad), dtype=float)
-        x = np.array(model.get_coordinate_vector() if X0 is None else X0, dtype=float)
+        x = np.array(model.coordinate_vector if X0 is None else X0, dtype=float)
         fixed_scale = None
         if not isinstance(x_scale, str):
             fixed_scale = np.broadcast_to(np.asarray(x_scale, dtype=float), x.shape)
@@ -99,8 +99,8 @@ def predict_dihedral_tangent(
         raise ValueError("linear_solver must be 'direct' or 'lsmr'.")
     tolerance = finite("linear_tol", linear_tol, positive=True)
     maxiter = integer("maxiter", maxiter, minimum=1)
-    if x.ndim != 1 or x.size == 0 or x.size != model.num_variables():
-        raise ValueError(f"X0 must be a one-dimensional vector of size {model.num_variables()}.")
+    if x.ndim != 1 or x.size == 0 or x.size != model.num_variables:
+        raise ValueError(f"X0 must be a one-dimensional vector of size {model.num_variables}.")
     if X0 is not None and not np.all(np.isfinite(x)):
         raise ValueError("X0 must contain only finite values.")
     if fixed_scale is None and x_scale != "jac":

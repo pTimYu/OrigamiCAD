@@ -161,7 +161,7 @@ class ContactBarrier:
     def __init__(self, model: Cadder, distance: float, stiffness: float):
         if distance <= 0 or stiffness <= 0:
             raise ValueError("Contact distance and stiffness must be positive.")
-        index = {pid: i for i, pid in enumerate(model.point_ids())}
+        index = {pid: i for i, pid in enumerate(model.point_ids)}
         triangles, edges = [], set()
         for surface_id in model.surfaces:
             vertices = [index[pid] for pid in model._surface_vertices(surface_id)]

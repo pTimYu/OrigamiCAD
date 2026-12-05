@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
@@ -10,6 +10,14 @@ if TYPE_CHECKING:
     from .cadder import Cadder
 
 _EPSILON = 1e-24
+
+
+class PanelClearance(NamedTuple):
+    """Result of :func:`minimum_panel_clearance`; unpacks like a tuple."""
+
+    gap: float
+    closest_pair: tuple[str, str] | None
+    clipping: bool
 
 
 def _point_segment_distance(point, start, end) -> float:
@@ -151,9 +159,7 @@ def _surface_triangles(model: Cadder, surface_id: str) -> list[np.ndarray]:
     return [vertices[[0, index, index + 1]] for index in range(1, len(vertices) - 1)]
 
 
-def minimum_panel_clearance(
-    model: Cadder,
-) -> tuple[float, tuple[str, str] | None, bool]:
+def minimum_panel_clearance(model: Cadder) -> PanelClearance:
     """Return the closest non-adjacent panel gap and clipping diagnostic.
 
     Panels sharing a complete edge are direct hinge/boundary neighbors and
@@ -161,7 +167,9 @@ def minimum_panel_clearance(
     only one vertex are still tested for transverse intersection; their
     permanent point contact is omitted only from the minimum-gap statistic.
 
-    The result is ``(gap, (surface, surface) or None, clipping)``.
+    Returns a :class:`PanelClearance` with ``gap``, ``closest_pair`` (two
+    surface IDs, or None), and ``clipping``. It also unpacks as
+    ``gap, closest_pair, clipping = minimum_panel_clearance(model)``.
     """
     surface_ids = list(model.surfaces)
     vertices = [set(model._surface_vertices(sid)) for sid in surface_ids]
@@ -199,4 +207,4 @@ def minimum_panel_clearance(
                 minimum_gap = pair_gap
                 closest_pair = (surface_ids[first], surface_ids[second])
 
-    return minimum_gap, closest_pair, clipping
+    return PanelClearance(minimum_gap, closest_pair, clipping)

@@ -10,8 +10,10 @@ exporting JSON, DXF, STL, or STEP files.
 - [Quick start](#quick-start)
 - [Examples](#examples)
 - [Crease patterns](#crease-patterns)
+- [Your own patterns](#your-own-patterns)
 - [Laser-cut sheet layouts](#laser-cut-sheet-layouts)
 - [Folding kinematics](#folding-kinematics)
+- [Models and coordinates](#models-and-coordinates)
 - [Cargo dimensions](#cargo-dimensions)
 - [Panel clearance](#panel-clearance)
 - [Snap-through insertion](#snap-through-insertion)
@@ -19,6 +21,7 @@ exporting JSON, DXF, STL, or STEP files.
 - [Crease metadata](#crease-metadata)
 - [Jacobians](#jacobians)
 - [Solver internals](#solver-internals)
+- [Upgrading from 0.2](#upgrading-from-02)
 - [Development](#development)
 - [License](#license)
 
@@ -68,15 +71,19 @@ python -c "import origamicad; print(origamicad.__version__)"
 Build a hexagon packaging pattern and fold it to 135 degrees:
 
 ```python
-from origamicad import Cadder, TwoDDrawer
-from origamicad.patterns.hexagon import build_packaging, solve_kinematics
+from origamicad import Cadder
+from origamicad.patterns.hexagon import fold, hex_rectangle
 
-pattern = TwoDDrawer()
-build_packaging(pattern)
-
-model = Cadder.from_drawer(pattern)
-result = solve_kinematics(model, final_dihedral=135.0, steps=3, tol=1e-10)
+pattern = hex_rectangle()                  # a new 2D crease pattern
+result = fold(Cadder.from_drawer(pattern), final_dihedral=135.0)
+folded = result.model                      # a new, folded 3D model
+print(result.report.success, folded.coordinates.shape)
 ```
+
+As in NumPy, functions such as `hex_rectangle` and `fold` return new objects
+and never change their arguments, while methods such as `pattern.add_point`
+change the object they belong to. Results are objects with attributes, for
+example `result.model` and `result.report`.
 
 ## Examples
 
@@ -87,6 +94,7 @@ them from the project root, for example:
 ```bash
 python -m examples.hexagon_example_2d
 python -m examples.hexagon_example_3d
+python -m examples.custom_hexagon_pattern
 python -m examples.simple_hexagon_insertion_projection_dxf
 ```
 
@@ -128,18 +136,19 @@ complete folded surface.
 
 ## Crease patterns
 
-Pass `reverse=True` to `build_packaging` to exchange all mountain and valley
-crease labels and their kinematic metadata.
+`hex_rectangle()` and `hex_loops()` each return a new `TwoDDrawer`. Their unit
+cells are recorded in `pattern.attrs["hex_units"]`. Pass `reverse=True` to
+exchange all mountain and valley crease labels and their kinematic metadata,
+and `unit=` to set the length unit of `l` (default `"mm"`).
 
 ### Concentric hexagonal loops
 
-Draw concentric hexagonal loops with an optional central cavity:
+Make concentric hexagonal loops with an optional central cavity:
 
 ```python
-from origamicad.patterns.hexagon import draw_hex_loops
+from origamicad.patterns.hexagon import hex_loops
 
-pattern = TwoDDrawer()
-draw_hex_loops(pattern, n=3, cavity_loops=1)
+pattern = hex_loops(n=3, cavity_loops=1)
 pattern.draw()
 ```
 
@@ -147,7 +156,7 @@ pattern.draw()
 For a three-loop structure, `0` keeps the full pattern, `1` opens the innermost
 loop, and `2` leaves only the outer loop. Shared panels and strips projecting
 into the cavity are removed, and exposed edges become cut boundaries. The
-outer dimensions stay the same. Returned units retain their original numbering
+outer dimensions stay the same. The unit cells keep their original numbering
 and reference only surviving geometry.
 
 ### Hole punches
@@ -156,16 +165,61 @@ Set `enable_hole_punch_outer` to a hole diameter to punch the outer side
 parallelograms only, including when a cavity is present:
 
 ```python
-draw_hex_loops(TwoDDrawer(), n=3, cavity_loops=1, enable_hole_punch_outer=2.5)
+pattern = hex_loops(n=3, cavity_loops=1, enable_hole_punch_outer=2.5)
 ```
 
 The default `0.0` disables holes. The diameter uses the pattern's length units
 and must be no larger than `sqrt(3) * l / 2` so it fits within the panel.
 Interior panels and panels bordering only the cavity are left unpunched.
-When using `Cadder.from_drawer(pattern)` and `solve_kinematics`, hole contours
-move with their panels without adding folding degrees of freedom. The 3D
-preview and zero-thickness STEP export preserve the openings, including in
-stacked layers.
+When using `Cadder.from_drawer(pattern)` and `fold`, hole contours move with
+their panels without adding folding degrees of freedom. The 3D preview and
+zero-thickness STEP export preserve the openings, including in stacked layers.
+
+## Your own patterns
+
+A pattern is a `TwoDDrawer`, and a pattern function is any function that
+returns one. `hex_loops` and `hex_rectangle` are written that way, from public
+pieces you can use as well:
+
+- `add_hex_unit_cell(pattern, start_point, l=15, reverse=False)` adds one
+  unit cell: a hexagonal void with six triangles and six parallelograms
+  around it. A cell that overlaps existing cells shares their points, lines,
+  and panels. The cell is numbered after the existing ones and recorded in
+  `pattern.attrs`, so the finished pattern can be folded with `fold`.
+- `hex_lattice_point(a, b, l=15, origin=(0, 0))` is the start point of the
+  cell at lattice position `(a, b)`: `origin + a * u + b * v` with
+  `u = (2.5 l, -sqrt(3)/2 l)` and `v = (2 l, sqrt(3) l)`.
+
+```python
+from origamicad import Cadder, TwoDDrawer
+from origamicad.patterns.hexagon import add_hex_unit_cell, fold, hex_lattice_point
+
+def hex_strip(n=4, l=15.0, unit="mm"):
+    """One row of unit cells."""
+    pattern = TwoDDrawer(unit=unit)
+    for k in range(n):
+        add_hex_unit_cell(pattern, hex_lattice_point(k, 0, l), l=l)
+    return pattern
+
+folded = fold(Cadder.from_drawer(hex_strip(5)), final_dihedral=135.0).model
+```
+
+The cells `(0, 0), (-1, 1), (0, 1), (1, 0), (1, -1), (0, -1), (-1, 0)`, in
+that order, give exactly `hex_loops(n=2)`. Run
+`python -m examples.custom_hexagon_pattern` for a complete script.
+
+Patterns that are not made of hexagon cells use the drawing methods of
+`TwoDDrawer` directly: `add_point`, `add_line`, `add_surface`, `add_triangle`,
+`add_parallelogram`, and `add_hole_punch`. Points closer than `point_tol`
+(default `1e-9`) merge into one, and repeated lines and panels merge as well.
+
+Data that belongs to a pattern family goes into `pattern.attrs`, a plain
+dictionary like `pandas.DataFrame.attrs`. The core carries it unchanged
+through `Cadder.from_drawer`, `to_2d_drawer`, `copy()`, and JSON files, where
+each entry is a top-level key; the hexagon family keeps `hex_units` and
+`hex_creases` there. A new pattern family therefore needs no change to the
+core. It adds its own module with its own building blocks and, to fold, its
+own function built on the generic constraints and `model.solve()`.
 
 ## Laser-cut sheet layouts
 
@@ -174,14 +228,11 @@ dimensions, margins, and spacing in millimetres. This example uses a 558.8 mm
 by 711.2 mm sheet with a 2 mm edge margin.
 
 ```python
-from origamicad import TwoDDrawer
 from origamicad.io import SheetPattern, save_sheet_dxf
-from origamicad.patterns.hexagon import draw_hex_loops
+from origamicad.patterns.hexagon import hex_loops
 
-plain = TwoDDrawer(unit="mm")
-punched = TwoDDrawer(unit="mm")
-draw_hex_loops(plain, n=2, l=15)
-draw_hex_loops(punched, n=2, l=15, enable_hole_punch_outer=2.5)
+plain = hex_loops(n=2, l=15)
+punched = hex_loops(n=2, l=15, enable_hole_punch_outer=2.5)
 
 layout = save_sheet_dxf(
     [SheetPattern("plain", plain), SheetPattern("punched", punched)],
@@ -220,9 +271,18 @@ Run `python -m examples.mixed_pattern_sheet_dxf` to write the example to
 
 ## Folding kinematics
 
+`fold(model, final_dihedral)` returns a `FoldResult`. `result.model` is a new,
+folded model; `result.report`, `result.constraint_info`, and `result.hybrid`
+describe the solve. The model passed in is not changed. The new model shares
+the unchanged topology (lines, surfaces, holes, and the entries of `attrs`)
+with it, so treat that topology as read-only, or work on `model.copy()`, an
+independent copy. Only the coordinates and the constraints that folding
+retargets are copied, which takes about 0.3 % of the time of the fold itself.
+`fold` prints nothing unless you pass `verbose=True`.
+
 ### Hybrid solver
 
-`solve_kinematics` uses a hybrid algorithm by default: take `steps=3` tangent
+`fold` uses a hybrid algorithm by default: take `steps=3` tangent
 steps from the flat 180-degree coordinates toward `final_dihedral`, then refine
 the predicted coordinates with the nonlinear solver. There is no nonlinear
 starting-pose solve. Set `steps` to any nonnegative integer; `steps=0` solves
@@ -232,8 +292,8 @@ without nonlinear correction between steps. If tangent prediction fails, the
 solver falls back to the direct endpoint guess.
 
 `max_nfev` defaults to 5000 evaluations for final refinement.
-`result["report"].nfev` counts that nonlinear stage; tangent steps are not
-counted in it. `result["hybrid"]` contains `requested_steps`,
+`result.report.nfev` counts that nonlinear stage; tangent steps are not
+counted in it. `result.hybrid` has `requested_steps`,
 `completed_steps`, `refinement_nfev`, `linear_iterations`, and
 `fallback_reason` (`None` when no fallback was needed). `linear_iterations`
 counts tangent LSMR iterations and is zero with the default direct solver.
@@ -242,7 +302,7 @@ counts tangent LSMR iterations and is zero with the default direct solver.
 
 Both stages use `linear_solver="direct"` by default. Each tangent step and
 each step of the trust-region Gauss-Newton refinement factorizes the sparse
-normal equations once. Pass `linear_solver="lsmr"` to `solve_kinematics` or
+normal equations once. Pass `linear_solver="lsmr"` to `fold` or
 `Cadder.solve` for the iterative LSMR solver instead (`atol=btol=1e-10`,
 `maxiter=5000`), which refines inside SciPy's trust-region solver; it is
 several times slower on large patterns and is also what a direct step falls
@@ -251,7 +311,7 @@ default, and final refinement owns the full `max_nfev` budget. The kinematics re
 final refinement at the requested angle. `Cadder.solve` remains the generic
 nonlinear solver.
 
-`Cadder.solve` and `solve_kinematics` use `x_scale="jac"` by default to scale
+`Cadder.solve` and `fold` use `x_scale="jac"` by default to scale
 coordinate updates using Jacobian column norms. Pass `x_scale=1.0` to disable
 variable scaling, or supply positive per-coordinate scales. Hybrid tangent
 prediction uses the same scaling option. Residual equations, their physical
@@ -268,18 +328,19 @@ which the nonlinear solver determines. Positive-step solves instead begin at
 the model's flat 180-degree coordinates; an explicit `X0` may supply those
 starting coordinates.
 
-### Solving again at another angle
+### Folding again at another angle
 
-A solved model can be solved again at another angle:
+A folded model can be folded again at another angle:
 
 ```python
-solve_kinematics(model, final_dihedral=150.0)
-solve_kinematics(model, final_dihedral=120.0)   # continues from 150 degrees
+r150 = fold(model, final_dihedral=150.0)
+r120 = fold(r150.model, final_dihedral=120.0)   # continues from 150 degrees
 ```
 
-The second call retargets the existing constraints instead of adding them
-again, and its tangent steps start from the angle the model is currently
+The second call retargets the constraints of the model it is given instead of
+adding them again, and its tangent steps start from the angle that model is
 folded to. A different `valley_z` moves the valley panels to the new height.
+Each call returns a new model, so `r150.model` stays at 150 degrees.
 
 ### Valley height
 
@@ -293,22 +354,47 @@ retained, including a height constraint the caller added under a
 
 ### Rank and mobility
 
-`solve_kinematics` returns after folding, without calculating Jacobian rank or
-mobility. Its `result["report"].rank` and `.mobility` fields are `-1`, meaning
+`fold` returns after folding, without calculating Jacobian rank or
+mobility. Its `result.report.rank` and `.mobility` fields are `-1`, meaning
 not computed. Calculate these diagnostics separately when needed:
 
 ```python
 from origamicad.patterns.hexagon import analyze_kinematics
 
-analysis = analyze_kinematics(model, tol=1e-8)
-print(analysis["rank"], analysis["mobility"])
+analysis = analyze_kinematics(result.model, tol=1e-8)
+print(analysis.rank, analysis.mobility)
 ```
 
-This analyzes the current coordinates without solving again or changing the
-model. It returns `rank`, `mobility`, `num_variables`, and `num_residuals`,
+This analyzes the model's coordinates without solving again or changing the
+model. Its result has `rank`, `mobility`, `num_variables`, and `num_residuals`,
 excluding hole-contour-only points from the variable count. The diagnostic
 still uses a dense rank calculation, so it can take substantial time and
 memory for large models. It does not update the earlier solve report.
+
+## Models and coordinates
+
+A `Cadder` model keeps all point coordinates in one NumPy array:
+
+- `model.coordinate_vector` is that array, `[x0, y0, z0, x1, ...]`: the vector
+  the solvers, `residual_vector(X)`, and the Jacobian columns use.
+- `model.coordinates` is the same memory as an `(N, 3)` array; row `i` is the
+  point `model.point_ids[i]`.
+- `model.points[pid]` is one point; reading or assigning `.x`, `.y`, or `.z`
+  reads or writes the same array.
+
+These are views, not copies: `model.coordinates[:, 2] += 1.0` raises the whole
+model. Assigning either property, in either shape, replaces every coordinate,
+so `model.coordinates = result.report.x` works. Use `.copy()` to keep a
+snapshot. Adding a point with `add_point` reallocates the array, so arrays
+taken earlier no longer follow the model, as with `np.append`; point objects
+stay valid. The `model.points` mapping itself is read-only: add points with
+`add_point`.
+
+Simple descriptions are properties: `model.num_points`, `model.num_variables`,
+and `model.point_ids`, and for a pattern `num_points`, `num_lines`,
+`num_surfaces`, `num_creases`, and `line_counts`. Calculations that take
+arguments or time, such as `model.jacobian()` and `model.mobility(tol)`,
+remain methods.
 
 ## Cargo dimensions
 
@@ -332,9 +418,10 @@ height = calculate_cargo_height(l=15.0, theta=135.0)
 
 ## Panel clearance
 
-`minimum_panel_clearance(model)` returns the smallest gap between panels that
-do not share an edge, the pair it occurs at, and whether any panels pass
-through each other:
+`minimum_panel_clearance(model)` returns a `PanelClearance` with the smallest
+gap between panels that do not share an edge (`gap`), the pair it occurs at
+(`closest_pair`), and whether any panels pass through each other (`clipping`).
+It also unpacks like a tuple:
 
 ```python
 from origamicad.patterns.hexagon import minimum_panel_clearance
@@ -382,7 +469,7 @@ intersections are checked on the exact fold, and each one found excludes the
 panel states that cause it before the program is solved again. Two loops take
 0.1 s and a 2-2-3-4 package about 1 s.
 
-For a `build_packaging` pattern the cargo is the rectangle that rests on the
+For a `hex_rectangle` pattern the cargo is the rectangle that rests on the
 vertices of the cavity in the unsnapped fold (`cargo_rectangle`; its size
 equals `calculate_cargo_size`). The vertices it rests on keep resting on the
 same face of the cargo and no other point may enter the rectangle. By default
@@ -394,7 +481,7 @@ and no alternating units, which shears the walls instead. A side on which the
 cavity is open is left free, so an open package needs no second half. For a
 pattern without a cavity, or when `held` is given, the held parallelograms
 keep the fold angle instead (by default those of the innermost unit chain).
-The result is an exact rigid fold, so `result["assembly"]` stacks it.
+The result is an exact rigid fold, so `result.assembly` stacks it.
 
 ### Pressure method
 
@@ -428,16 +515,16 @@ enforced exactly as well.
 
 The pressure rises until `pressure_max`. Without it, the ramp ends when no
 panel snaps while the pressure triples (`hold_factor`), or when a panel is
-strained beyond `strain_limit`. `result["snap_events"]` lists every snap with
-its pressure, the panels involved, and the energy released; `result["path"]`
+strained beyond `strain_limit`. `result.snap_events` lists every snap with
+its pressure, the panels involved, and the energy released; `result.path`
 holds the pressure, energy, enclosed area, and lowest stiffness eigenvalue of
-every equilibrium. `result["model"]` is the state right after the last snap.
+every equilibrium. `result.model` is the state right after the last snap.
 If that state is an exact rigid folding (`rigid_compatible`), the model holds
 the exact geometry; otherwise panels are held against each other in a strained
 state, and `max_panel_strain` reports the largest strain.
 `stable_without_load` tells whether the state stays snapped when the pressure
 is removed. Stacking needs all mountain triangles at one height, so
-`result["assembly"]` is `None` for a strained state.
+`result.assembly` is `None` for a strained state.
 
 Results depend on the stiffness ratio and on the contact distance, and more
 than one stable snapped state can exist for the same pressure. The simulation
@@ -446,10 +533,10 @@ uniformly folded pattern.
 
 ### Open packages in the pressure method
 
-In the pressure method a pattern from `build_packaging` with one side open
+In the pressure method a pattern from `hex_rectangle` with one side open
 has no closed boundary to press on. Pass it as `model=`: it is completed with the same lattice continued
 over its 180-degree rotation, the closed ring is simulated, and the supplied
-half is returned (`result["closed_model"]` is the ring). A mirrored copy is
+half is returned (`result.closed_model` is the ring). A mirrored copy is
 not used because the lattice is chiral.
 
 ### The underlying mechanics solver
@@ -472,24 +559,25 @@ does not load it.
 
 ### Crease registry
 
-Hexagon patterns store each physical hinge once in `pattern.hex_creases`
-(and `model.hex_creases` after conversion). Each unit's `local_creases` list
+Hexagon patterns store each physical hinge once in
+`pattern.attrs["hex_creases"]` (and in the model's `attrs` after conversion).
+Each unit's `local_creases` list
 contains references with its local index, side, and edge direction. To read
 the resolved crease geometry, including the original local orientation, use:
 
 ```python
 from origamicad.patterns.hexagon import iter_local_creases
 
-for unit in pattern.hex_units:
+for unit in pattern.attrs["hex_units"]:
     for crease in iter_local_creases(pattern, unit):
         print(crease["edge"], crease["triangle"], crease["quad"], crease["kind"])
 ```
 
 The iterator returns snapshots; edit physical definitions through
-`hex_creases`. JSON export includes the registry and local references. The
-loaders also accept older files with inline crease records and convert them
-automatically. Projection and model conversion preserve the registry and unit
-memberships. Custom code that read `unit["local_creases"]` directly for physical
+`pattern.attrs["hex_creases"]`. JSON export includes the registry and local
+references. Older files with inline crease records still load; the hexagon
+functions convert them the first time they use them. Projection and model
+conversion preserve the registry and unit memberships. Custom code that read `unit["local_creases"]` directly for physical
 fields should use `iter_local_creases` instead.
 
 ### Shared references
@@ -504,8 +592,10 @@ hole-boundary, and insertion operations.
 ### Mountain and valley labels
 
 Mountain/valley classifications come from the 2D builder's `triangle_kinds`
-and physical crease metadata. Build/import validates these records and prepares
-an ordered constraint plan. Kinematics and initialization read the stored
+and physical crease metadata. The pattern functions validate these records
+when they build a pattern, and the first fold of a model validates them again
+and prepares an ordered constraint plan; a model loaded from a file is
+therefore checked when it is first folded. Kinematics and initialization read the stored
 labels directly; they do not rediscover them by searching the drawing's lines.
 Missing or conflicting triangle labels require correcting/rebuilding the 2D
 metadata. Older inline crease records with triangle labels remain supported.
@@ -513,8 +603,7 @@ metadata. Older inline crease records with triangle labels remain supported.
 ## Jacobians
 
 Analytic constraint Jacobians are available for the full model or one
-constraint. Build constraints first (for example by calling `solve_kinematics`),
-then use:
+constraint. Use a model that has constraints, for example `fold(...).model`:
 
 ```python
 from origamicad import JacobianBuilder
@@ -526,12 +615,12 @@ J_constraint = builder.for_constraint(constraint_id)
 J_dense = builder.build(sparse=False)        # NumPy array
 
 # Equivalent model methods; X optionally evaluates another configuration
-# without changing model.points.
-J = model.jacobian(X=model.get_coordinate_vector())
+# without changing the model.
+J = model.jacobian(X=model.coordinate_vector)
 J_constraint = model.constraint_jacobian(constraint_id, sparse=False)
 ```
 
-Rows follow `residual_vector()` order. Columns follow the coordinate vector
+Rows follow `residual_vector()` order. Columns follow `model.coordinate_vector`,
 `[x0, y0, z0, x1, y1, z1, ...]`, including all model points for an individual
 constraint. The constraint kinds are bar lengths, fixed coordinates, signed
 dihedral increments, horizontal surfaces, and surface heights. Fixed-point
@@ -563,6 +652,34 @@ geometry at identical trial coordinates, without writing those coordinates
 into the model. The plan is discarded after solving; public evaluations
 outside a solve observe direct edits to points and constraints.
 
+## Upgrading from 0.2
+
+Version 0.3 changes the API so that functions create and return objects
+instead of changing their arguments. Old names were removed rather than kept
+as aliases, so code written for 0.2 fails with an error instead of silently
+doing something else.
+
+| 0.2 | 0.3 |
+| --- | --- |
+| `p = TwoDDrawer(...)`; `draw_hex_loops(p, ...)` | `p = hex_loops(...)` |
+| `p = TwoDDrawer(...)`; `build_packaging(p, ...)` | `p = hex_rectangle(...)` |
+| `hex_unit_chain(p, count=k, ...)` | `add_hex_unit_cell(p, ...)` |
+| `solve_kinematics(model, ...)`, then `model` | `fold(model, ...).model` |
+| `result["report"]`, `stack["model"]`, ... | `result.report`, `stack.model`, ... |
+| `analysis["rank"]` | `analysis.rank` |
+| `model.get_coordinate_vector()` | `model.coordinate_vector.copy()` |
+| `model.set_coordinate_vector(X)` | `model.coordinate_vector = X` |
+| `model.num_points()`, `num_variables()`, `point_ids()` | `model.num_points`, `num_variables`, `point_ids` |
+| `pattern.count_lines_by_kind()`, `count_creases()` | `pattern.line_counts`, `num_creases` |
+| `pattern.count_valley_creases()` | `pattern.line_counts["valley"]` |
+| `pattern.summary()` | `num_points`, `num_lines`, `num_surfaces`, ... |
+| `pattern.hex_units`, `pattern.hex_creases` | `pattern.attrs["hex_units"]`, `pattern.attrs["hex_creases"]` |
+| `solve_kinematics(...)` printed a line | `fold(..., verbose=True)` |
+
+`get_coordinate_vector()` returned a copy; `coordinate_vector` is the model's
+own storage, so add `.copy()` where code keeps the old values. JSON files
+from 0.2 load unchanged.
+
 ## Development
 
 ### Package layout
@@ -573,8 +690,8 @@ The reusable core is kept separate from pattern-specific code:
 origamicad/
   _validation.py        # argument checks shared by builders, solvers, exporters
   core/                 # generic 2D/3D models and constraint solver
-    two_d_drawer.py     # TwoDDrawer: 2D points, lines, surfaces, and preview
-    cadder.py           # Cadder: 3D model, constraints, and nonlinear solve
+    two_d_drawer.py     # TwoDDrawer: 2D points, lines, surfaces, attrs, preview
+    cadder.py           # Cadder: 3D coordinate array, constraints, nonlinear solve
     visualization.py    # 3D preview drawn by Cadder.draw()
     topology.py         # panel rigidity plans, boundary loops, loop areas
     panel_holes.py      # keeps panel holes attached without extra freedom
@@ -588,9 +705,9 @@ origamicad/
     contact.py          # barrier energy that keeps panels apart
   patterns/
     hexagon/
-      layout.py         # hexagon geometry and metadata generation
-      metadata.py       # shared hexagon metadata types
-      kinematics.py     # hexagon-specific constraint setup and solving
+      layout.py         # unit cells, lattice points, hex_loops, hex_rectangle
+      metadata.py       # hexagon metadata kept in attrs
+      kinematics.py     # fold(): hexagon constraints and solving
       cargo.py          # cargo dimensions of a folded package
       stacking.py       # layer stacks from solved models or 2D patterns
       snap_lines.py     # snap lines and the closed-form rigid fold

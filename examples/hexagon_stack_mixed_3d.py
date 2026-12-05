@@ -14,7 +14,7 @@ from pathlib import Path
 from origamicad import TwoDDrawer
 from origamicad.io.cad_export import save_cad
 from origamicad.patterns.hexagon import (
-    build_packaging,
+    hex_rectangle,
     stack_mixed_layers,
 )
 
@@ -29,9 +29,7 @@ GEOMETRY_TOLERANCE = 1e-5
 
 def build_layer_pattern(*, fill_cavity: bool) -> TwoDDrawer:
     """Build one of the two aligned layer patterns used by the stack."""
-    pattern = TwoDDrawer(unit="mm", point_tol=1e-6)
-    build_packaging(
-        pattern,
+    return hex_rectangle(
         l=15,
         alpha=5,
         beta=5,
@@ -46,7 +44,6 @@ def build_layer_pattern(*, fill_cavity: bool) -> TwoDDrawer:
         rotate_cavity_to_horizon=True,
         fill_cavity=fill_cavity,
     )
-    return pattern
 
 
 def main() -> None:
@@ -65,8 +62,8 @@ def main() -> None:
             "tol": 1e-10,
         },
     )
-    assembly = stack["model"]
-    mixed_interface = stack["interfaces"][BOTTOM_FILLED_LAYERS - 1]
+    assembly = stack.model
+    mixed_interface = stack.interfaces[BOTTOM_FILLED_LAYERS - 1]
 
     OUTPUT_DIR.mkdir(exist_ok=True)
     step_path = OUTPUT_DIR / "hexagon_stack_mixed_3d.step"
@@ -76,18 +73,18 @@ def main() -> None:
 
     print(f"Filled bottom layers:           {BOTTOM_FILLED_LAYERS}")
     print(f"Open-cavity top layers:        {TOP_CAVITY_LAYERS}")
-    print(f"Solved layer height:           {stack['layer_height']:.6f} mm")
+    print(f"Solved layer height:           {stack.layer_height:.6f} mm")
     print(
         "Mixed adhesive triangles:      "
-        f"{mixed_interface['num_matched_surfaces']}"
+        f"{mixed_interface.num_matched_surfaces}"
     )
     print(
         "Mixed adhesive area:           "
-        f"{mixed_interface['adhesive_area']:.6f} mm^2"
+        f"{mixed_interface.adhesive_area:.6f} mm^2"
     )
     print(
         "Maximum mixed-interface error: "
-        f"{mixed_interface['max_interface_error']:.3e} mm"
+        f"{mixed_interface.max_interface_error:.3e} mm"
     )
     print(f"Saved STEP assembly:           {step_path}")
     print(f"Saved JSON assembly:           {json_path}")

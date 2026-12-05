@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from contextlib import contextmanager
+import copy
 from dataclasses import dataclass
 import json
 import math
@@ -16,6 +17,11 @@ if TYPE_CHECKING:
 # origamicad does not load the plotting stack.
 
 LineKind = Literal["valley", "mountain", "side", "rigid", "construction"]
+
+# Top-level entries of the 2D JSON format that the core itself reads.
+PATTERN_JSON_KEYS = frozenset({
+    "metadata", "points", "lines", "surfaces", "hole_punches", "surface_holes",
+})
 
 # Matplotlib style of every line kind, and the legend labels in legend order.
 LINE_STYLES = {
@@ -100,7 +106,10 @@ class TwoDDrawer:
         self.surfaces: Dict[str, Surface2D] = {}
         self.hole_punches: list[dict] = []
         self.surface_holes: dict[str, list[list[str]]] = {}
-        self.hex_creases: dict[str, dict] = {}
+        # Data of the pattern family that drew this pattern, such as the
+        # hexagon unit cells. It travels with the pattern through conversions,
+        # copies, and JSON files; the core does not interpret it.
+        self.attrs: dict = {}
 
         self._point_count = 0
         self._line_count = 0
@@ -193,8 +202,11 @@ class TwoDDrawer:
             for surface_id, loops in metadata.get("surface_holes", {}).items()
         }
 
-        from ..patterns.hexagon.metadata import load_hex_metadata
-        load_hex_metadata(drawer, metadata)
+        # Every other top-level entry belongs to the pattern family.
+        drawer.attrs = {
+            key: copy.deepcopy(value) for key, value in metadata.items()
+            if key not in PATTERN_JSON_KEYS
+        }
         drawer._point_count = len(drawer.points)
         drawer._line_count = len(drawer.lines)
         drawer._surface_count = len(drawer.surfaces)
@@ -667,72 +679,58 @@ class TwoDDrawer:
     # Counters / summary
     # ------------------------------------------------------------
 
-    def count_lines_by_kind(self) -> Dict[str, int]:
-        """Count all line objects by kind, including kinds with no lines."""
+    @property
+    def num_points(self) -> int:
+        return len(self.points)
+
+    @property
+    def num_lines(self) -> int:
+        return len(self.lines)
+
+    @property
+    def num_surfaces(self) -> int:
+        return len(self.surfaces)
+
+    @property
+    def line_counts(self) -> Dict[str, int]:
+        """Number of lines of each kind, including kinds with no lines."""
         counts = dict.fromkeys(LINE_STYLES, 0)
         for line in self.lines.values():
             counts[line.kind] += 1
         return counts
 
-    def count_creases(self) -> int:
-        """
-        Count physical crease segments.
-
-        Only valley and mountain lines are counted as creases.
-        Side, rigid, and construction lines are not counted.
-        """
-        counts = self.count_lines_by_kind()
+    @property
+    def num_creases(self) -> int:
+        """Number of valley and mountain lines."""
+        counts = self.line_counts
         return counts["valley"] + counts["mountain"]
-
-    def count_valley_creases(self) -> int:
-        """
-        Count valley crease segments only.
-        """
-        return self.count_lines_by_kind()["valley"]
-
-    def count_mountain_creases(self) -> int:
-        """
-        Count mountain crease segments only.
-        """
-        return self.count_lines_by_kind()["mountain"]
-
-    def summary(self) -> dict:
-        """
-        Return a compact summary of the current pattern.
-        """
-        line_counts = self.count_lines_by_kind()
-        return {
-            "num_points": len(self.points),
-            "num_lines": len(self.lines),
-            "num_surfaces": len(self.surfaces),
-            "num_creases": line_counts["valley"] + line_counts["mountain"],
-            "num_valley_creases": line_counts["valley"],
-            "num_mountain_creases": line_counts["mountain"],
-            "line_counts": line_counts,
-        }
 
     def print_summary(self) -> None:
         """
         Print a readable summary of the current pattern.
         """
-        s = self.summary()
+        line_counts = self.line_counts
 
         print("Pattern summary")
         print("----------------")
-        print(f"Points:             {s['num_points']}")
-        print(f"Lines:              {s['num_lines']}")
-        print(f"Surfaces:           {s['num_surfaces']}")
-        print(f"Creases:            {s['num_creases']}")
-        print(f"  Valley creases:   {s['num_valley_creases']}")
-        print(f"  Mountain creases: {s['num_mountain_creases']}")
+        print(f"Points:             {self.num_points}")
+        print(f"Lines:              {self.num_lines}")
+        print(f"Surfaces:           {self.num_surfaces}")
+        print(f"Creases:            {line_counts['valley'] + line_counts['mountain']}")
+        print(f"  Valley creases:   {line_counts['valley']}")
+        print(f"  Mountain creases: {line_counts['mountain']}")
         print("")
         print("Line counts:")
-        for kind, count in s["line_counts"].items():
+        for kind, count in line_counts.items():
             print(f"  {kind}: {count}")
 
     # ------------------------------------------------------------
     # Query / export
     # ------------------------------------------------------------
+
+    def copy(self) -> "TwoDDrawer":
+        """Return an independent copy, like ``ndarray.copy()``."""
+        return copy.deepcopy(self)
 
     def to_dict(self) -> dict:
         """
@@ -763,9 +761,10 @@ class TwoDDrawer:
             },
         }
 
-        if hasattr(self, "hex_units"):
-            data["hex_units"] = self.hex_units
-            data["hex_creases"] = self.hex_creases
+        reserved = PATTERN_JSON_KEYS & self.attrs.keys()
+        if reserved:
+            raise ValueError(f"attrs cannot use the reserved keys {sorted(reserved)}.")
+        data.update(self.attrs)
 
         if self.hole_punches:
             data["hole_punches"] = self.hole_punches

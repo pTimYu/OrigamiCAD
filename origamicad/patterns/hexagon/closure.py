@@ -15,8 +15,8 @@ from typing import NamedTuple, Optional
 import numpy as np
 
 from ...core.two_d_drawer import TwoDDrawer
-from .layout import hex_unit_chain
-from .metadata import normalize_hex_creases
+from .layout import _building, _draw_unit_cell
+from .metadata import _hex_units, normalize_hex_creases
 
 _NEIGHBORS = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1))
 
@@ -38,8 +38,8 @@ class ClosedPattern(NamedTuple):
 
 def _lattice(pattern):
     """Return the lattice frame and each complete unit's integer cell."""
-    units = [unit for unit in pattern.hex_units if len(unit["mid"]) == 6]
-    if len(units) != len(pattern.hex_units) or not units:
+    units = [unit for unit in _hex_units(pattern) if len(unit["mid"]) == 6]
+    if len(units) != len(_hex_units(pattern)) or not units:
         raise ValueError("Half-turn closure needs a pattern of complete unit chains.")
 
     def xy(point_id):
@@ -142,23 +142,24 @@ def close_open_pattern(pattern) -> Optional[ClosedPattern]:
         return None
     closed = TwoDDrawer(unit=pattern.unit, point_tol=getattr(pattern, "point_tol", 1e-6))
     drawn = []
-    for unit, cell in zip(units, cells):
-        start = origin + basis @ np.array(cell, dtype=float)
-        drawn.append(hex_unit_chain(
-            closed, start_point=(float(start[0]), float(start[1])), l=side,
-            count=int(unit["count"]), reverse=reverse,
-        ))
-    next_count = max(int(unit["count"]) for unit in units) + 1
     added = []
-    for cell in sorted({(center[0] - i, center[1] - j) for i, j in cells}):
-        start = origin + basis @ np.array(cell, dtype=float)
-        drawn.append(hex_unit_chain(
-            closed, start_point=(float(start[0]), float(start[1])), l=side,
-            count=next_count, reverse=reverse,
-        ))
-        added.append(next_count)
-        next_count += 1
-    closed.hex_units = drawn
+    # The original cells keep their counts, so their IDs stay the same.
+    with _building(closed):
+        for unit, cell in zip(units, cells):
+            start = origin + basis @ np.array(cell, dtype=float)
+            drawn.append(_draw_unit_cell(
+                closed, (float(start[0]), float(start[1])), side,
+                int(unit["count"]), reverse,
+            ))
+        next_count = max(int(unit["count"]) for unit in units) + 1
+        for cell in sorted({(center[0] - i, center[1] - j) for i, j in cells}):
+            start = origin + basis @ np.array(cell, dtype=float)
+            drawn.append(_draw_unit_cell(
+                closed, (float(start[0]), float(start[1])), side, next_count, reverse,
+            ))
+            added.append(next_count)
+            next_count += 1
+    closed.attrs["hex_units"] = drawn
     normalize_hex_creases(closed)
 
     for surface_id, surface in pattern.surfaces.items():

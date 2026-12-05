@@ -12,10 +12,10 @@ Run from the project root:
 
 from pathlib import Path
 
-from origamicad import Cadder, TwoDDrawer
+from origamicad import Cadder
 from origamicad.patterns.hexagon import (
-    build_packaging,
     draw_insertion_simulation,
+    hex_rectangle,
     print_insertion_report,
     simulate_insertion,
 )
@@ -25,10 +25,7 @@ OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 
 
 def main() -> None:
-    pattern = TwoDDrawer(unit="mm", point_tol=1e-6)
-    build_packaging(
-        pattern, l=15.0, alpha=1, beta=1, gamma=2, delta=2, enable_left_open=True,
-    )
+    pattern = hex_rectangle(l=15.0, alpha=1, beta=1, gamma=2, delta=2, enable_left_open=True)
     model = Cadder.from_drawer(pattern)
 
     result = simulate_insertion(
@@ -44,8 +41,8 @@ def main() -> None:
     )
     print("")
     print_insertion_report(result)
-    print(f"Panels in the supplied half:      {len(result['model'].surfaces)}")
-    print(f"Panels in the simulated ring:     {len(result['closed_model'].surfaces)}")
+    print(f"Panels in the supplied half:      {len(result.model.surfaces)}")
+    print(f"Panels in the simulated ring:     {len(result.closed_model.surfaces)}")
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     drawing_path = OUTPUT_DIR / "hexagon_packaging_insertion.png"

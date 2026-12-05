@@ -26,7 +26,7 @@ from typing import Iterable
 
 import numpy as np
 
-from .metadata import hex_constraint_plan, iter_local_creases
+from .metadata import _hex_units, hex_constraint_plan, iter_local_creases
 
 
 def _unit_quads(owner, unit) -> dict[int, str]:
@@ -55,7 +55,7 @@ def snap_lines(owner) -> list[tuple[str, ...]]:
             item = parent[item]
         return item
 
-    for unit in owner.hex_units:
+    for unit in _hex_units(owner):
         quads = _unit_quads(owner, unit)
         for quad in quads.values():
             parent.setdefault(quad, quad)
@@ -72,7 +72,7 @@ def snap_lines(owner) -> list[tuple[str, ...]]:
 def _quad_links(owner, xy):
     """For every parallelogram: its two triangles and its flat width vector."""
     creases = defaultdict(list)
-    for unit in owner.hex_units:
+    for unit in _hex_units(owner):
         for crease in iter_local_creases(owner, unit):
             entry = (crease["triangle"], tuple(crease["edge"]))
             if entry[0] not in [triangle for triangle, _ in creases[crease["quad"]]]:
@@ -122,8 +122,8 @@ def fold_with_snapped_panels(
     if not 0.0 < fold < np.pi:
         raise ValueError("dihedral_deg must be between 0 and 180 degrees.")
     snapped = set(snapped)
-    point_ids = model.point_ids()
-    flat = model.get_coordinate_vector().reshape(-1, 3)
+    point_ids = model.point_ids
+    flat = model.coordinates
     xy = {pid: flat[i, :2].copy() for i, pid in enumerate(point_ids)}
     links = _quad_links(model, xy)
     unknown = snapped - links.keys()

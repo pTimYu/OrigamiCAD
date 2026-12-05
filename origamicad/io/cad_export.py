@@ -59,9 +59,13 @@ def model_to_dict(model) -> dict:
             "vertices": model._surface_vertices(surface_id),
         }
 
-    if model.hex_units:
-        data["hex_units"] = _json_ready(model.hex_units)
-        data["hex_creases"] = _json_ready(model.hex_creases)
+    from ..core.cadder import MODEL_JSON_KEYS
+
+    reserved = MODEL_JSON_KEYS & model.attrs.keys()
+    if reserved:
+        raise ValueError(f"attrs cannot use the reserved keys {sorted(reserved)}.")
+    for key, value in model.attrs.items():
+        data[key] = _json_ready(value)
     if getattr(model, "surface_holes", None):
         data["surface_holes"] = _json_ready(model.surface_holes)
 

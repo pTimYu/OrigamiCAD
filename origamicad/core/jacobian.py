@@ -18,8 +18,8 @@ class JacobianBuilder:
     """Build analytic Jacobians for one constraint or the entire model.
 
     Rows follow ``model.residual_vector()`` (constraint insertion order, then
-    residual component order). Columns follow ``model.get_coordinate_vector()``:
-    x, y, z for each point in ``model.point_ids()`` order. A single-constraint
+    residual component order). Columns follow ``model.coordinate_vector``:
+    x, y, z for each point in ``model.point_ids`` order. A single-constraint
     matrix retains all model columns, including zeros for unrelated points.
 
     By default results are SciPy CSR matrices; ``sparse=False`` returns a dense

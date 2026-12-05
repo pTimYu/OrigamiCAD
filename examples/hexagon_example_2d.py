@@ -9,15 +9,12 @@ You can also run this file directly from an IDE.
 
 from pathlib import Path
 
-from origamicad import TwoDDrawer
-from origamicad.patterns.hexagon import build_packaging
+from origamicad.patterns.hexagon import hex_rectangle
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 
 def main() -> None:
-    pattern = TwoDDrawer(unit="mm", point_tol=1e-6)
-    build_packaging(
-        pattern,
+    pattern = hex_rectangle(
         l=15,
         alpha=2,
         beta=2,

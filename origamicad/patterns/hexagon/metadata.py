@@ -1,7 +1,6 @@
 """Type definitions shared by hexagon layout and kinematic operations."""
 
 from contextlib import contextmanager
-from copy import deepcopy
 from dataclasses import dataclass
 from typing import Literal, TypeAlias, TypedDict
 
@@ -57,6 +56,16 @@ class HexUnit(TypedDict):
     local_creases: list[CreaseReference]
 
 
+def _hex_units(owner) -> list:
+    """The hexagon unit cells stored in ``owner.attrs`` (empty if none)."""
+    return owner.attrs.get("hex_units", [])
+
+
+def _hex_creases(owner) -> dict:
+    """The physical crease registry stored in ``owner.attrs`` (empty if none)."""
+    return owner.attrs.get("hex_creases", {})
+
+
 def crease_key(crease):
     return tuple(sorted(crease["edge"])), crease["triangle"], crease["quad"]
 
@@ -93,8 +102,8 @@ def _plan_signature(owner):
     # directly. Compare values, not object IDs or lengths. Exclude XYZ so
     # continuation and coordinate updates reuse the compiled plan.
     return (tuple(owner.points), surface_topology(owner), tuple(_line_records(owner)),
-            _freeze(getattr(owner, "hex_units", [])),
-            _freeze(getattr(owner, "hex_creases", {})))
+            _freeze(_hex_units(owner)),
+            _freeze(_hex_creases(owner)))
 
 
 def _compile_constraint_plan(owner, units, registry):
@@ -214,8 +223,7 @@ def indexed_creases(pattern):
     if getattr(pattern, "_hex_crease_index", None) is not None:
         yield
         return
-    registry = getattr(pattern, "hex_creases", {})
-    pattern.hex_creases = registry
+    registry = pattern.attrs.setdefault("hex_creases", {})
     index = {}
     for cid, crease in registry.items():
         _validate_physical(crease)
@@ -238,11 +246,12 @@ def register_crease(pattern, local):
     cid = index.get(key)
     if cid is None:
         cid = f"crease_u{local['unit']}_i{local['local_index']}_{local['side']}"
-        if cid in pattern.hex_creases:
+        registry = pattern.attrs["hex_creases"]
+        if cid in registry:
             raise ValueError(f"Crease ID '{cid}' describes different geometry.")
-        pattern.hex_creases[cid] = _physical_definition(local)
+        registry[cid] = _physical_definition(local)
         index[key] = cid
-    physical = pattern.hex_creases[cid]
+    physical = pattern.attrs["hex_creases"][cid]
     if physical["kind"] != local["kind"]:
         raise ValueError(f"Conflicting mountain/valley definitions for crease '{cid}'.")
     return {"crease": cid, "local_index": local["local_index"], "side": local["side"],
@@ -253,9 +262,10 @@ def iter_local_creases(owner, unit):
     """Resolve unit references without changing their local edge direction.
 
     Older inline crease dictionaries are also accepted. Resolved dictionaries
-    are snapshots for reading; edit physical definitions through ``hex_creases``.
+    are snapshots for reading; edit physical definitions through
+    ``owner.attrs["hex_creases"]``.
     """
-    registry = getattr(owner, "hex_creases", {})
+    registry = _hex_creases(owner)
     for ref in unit.get("local_creases", []):
         if "crease" not in ref:
             yield ref
@@ -284,8 +294,8 @@ def normalize_hex_creases(owner):
     Validate before replacing metadata. Existing registry IDs survive normal
     loads and cavity removal; consistent legacy descriptions are interned.
     """
-    registry = getattr(owner, "hex_creases", {})
-    units = getattr(owner, "hex_units", [])
+    registry = _hex_creases(owner)
+    units = _hex_units(owner)
     normalized_registry, index, normalized_units = {}, {}, []
     counts = set()
     for unit in units:
@@ -322,12 +332,6 @@ def normalize_hex_creases(owner):
     # Compile after layout merging/cavity removal, or while loading metadata.
     # Validate before publishing either the normalized records or the plan.
     plan = _compile_constraint_plan(owner, normalized_units, normalized_registry)
-    owner.hex_units = normalized_units
-    owner.hex_creases = normalized_registry
+    owner.attrs["hex_units"] = normalized_units
+    owner.attrs["hex_creases"] = normalized_registry
     owner._hex_constraint_cache = _plan_signature(owner), plan
-
-
-def load_hex_metadata(owner, metadata):
-    owner.hex_units = deepcopy(metadata.get("hex_units", []))
-    owner.hex_creases = deepcopy(metadata.get("hex_creases", {}))
-    normalize_hex_creases(owner)

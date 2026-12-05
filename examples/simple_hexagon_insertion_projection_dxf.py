@@ -7,8 +7,8 @@ Run from the project root:
 
 from pathlib import Path
 
-from origamicad import Cadder, TwoDDrawer
-from origamicad.patterns.hexagon import draw_hex_loops, simulate_insertion
+from origamicad import Cadder
+from origamicad.patterns.hexagon import hex_loops, simulate_insertion
 
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
@@ -16,8 +16,7 @@ DXF_PATH = OUTPUT_DIR / "simple_hexagon_insertion_projection_120.dxf"
 
 
 def main() -> None:
-    pattern = TwoDDrawer(unit="mm", point_tol=1e-6)
-    draw_hex_loops(pattern, n=2, start_point=(0.0, 0.0), l=15.0)
+    pattern = hex_loops(n=2, start_point=(0.0, 0.0), l=15.0)
     model = Cadder.from_drawer(pattern)
 
     result = simulate_insertion(
@@ -29,7 +28,7 @@ def main() -> None:
     )
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
-    saved_path = result["model"].save_xy_dxf(
+    saved_path = result.model.save_xy_dxf(
         DXF_PATH,
         include_creases=True,
         crease_style="dashed",

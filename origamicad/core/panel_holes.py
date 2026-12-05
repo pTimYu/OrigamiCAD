@@ -57,9 +57,9 @@ def panel_only_geometry(model):
     """Temporarily omit cutout vertices and restore them in their panel frames.
 
     Yield the full coordinate-vector indices retained for the solve, or None
-    when no cutout geometry exists. The original point, line, and hole maps
-    are restored even when the solve raises. Panel point objects stay shared
-    so the solved configuration is preserved.
+    when no cutout geometry exists. The original points, lines, and hole maps
+    are restored even when the solve raises, and the panel coordinates the
+    solve reached are written back into the full point storage.
     """
     if not model.surface_holes:
         yield None
@@ -67,18 +67,17 @@ def panel_only_geometry(model):
 
     cut_points = cut_point_ids(model)
     attachments = hole_attachments(model)
-    original_points = model.points
+    original_storage = model._point_ids, model._point_index, model._buffer
     original_lines = model.lines
     original_holes = model.surface_holes
+    panel_points = [pid for pid in model.point_ids if pid not in cut_points]
     coordinate_indices = np.array([
         3 * index + axis
-        for index, pid in enumerate(original_points)
+        for index, pid in enumerate(model.point_ids)
         if pid not in cut_points
         for axis in range(3)
     ], dtype=int)
-    model.points = {
-        pid: point for pid, point in original_points.items() if pid not in cut_points
-    }
+    model._select_points(panel_points)
     model.lines = {
         lid: line for lid, line in original_lines.items()
         if not (set(model._line_info(lid)[:2]) & cut_points)
@@ -89,7 +88,9 @@ def panel_only_geometry(model):
     finally:
         # Restore the maps before updating points so failures never leave a
         # model with missing cutout vertices or dangling face boundaries.
-        model.points = original_points
+        solved = model.coordinate_vector.copy()
+        model._point_ids, model._point_index, model._buffer = original_storage
+        model.coordinate_vector[coordinate_indices] = solved
         model.lines = original_lines
         model.surface_holes = original_holes
         place_holes(model, attachments)

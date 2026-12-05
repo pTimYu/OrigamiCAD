@@ -11,11 +11,11 @@ triangle rests on a mountain triangle from the layer below.
 
 from pathlib import Path
 
-from origamicad import Cadder, TwoDDrawer
+from origamicad import Cadder
 from origamicad.io.cad_export import save_cad
 from origamicad.patterns.hexagon import (
-    draw_hex_loops,
-    solve_kinematics,
+    fold,
+    hex_loops,
     stack_layers,
 )
 
@@ -27,9 +27,7 @@ NUM_LAYERS = 4
 
 
 def main() -> None:
-    base_pattern = TwoDDrawer(unit="mm", point_tol=1e-6)
-    draw_hex_loops(
-        base_pattern,
+    base_pattern = hex_loops(
         n=3,
         start_point=(0.0, 0.0),
         l=SIDE_LENGTH,
@@ -37,19 +35,18 @@ def main() -> None:
         enable_hole_punch_outer=2.5
     )
 
-    base_model = Cadder.from_drawer(base_pattern)
-    solve_kinematics(
-        base_model,
+    base_model = fold(
+        Cadder.from_drawer(base_pattern),
         final_dihedral=TARGET_DIHEDRAL_DEG,
         tol=1e-10,
-    )
+    ).model
 
     stack = stack_layers(
         base_model,
         num_layers=NUM_LAYERS,
         tolerance=1e-6 * max(1.0, SIDE_LENGTH),
     )
-    assembly = stack["model"]
+    assembly = stack.model
 
     OUTPUT_DIR.mkdir(exist_ok=True)
     output_path = OUTPUT_DIR / "simple_hexagon_four_layer_stack.step"
@@ -59,8 +56,8 @@ def main() -> None:
     #     separate_layer_parts=True,
     # )
 
-    print(f"Solved layer height:     {stack['layer_height']:.6f} mm")
-    print(f"Maximum interface error: {stack['max_interface_error']:.3e} mm")
+    print(f"Solved layer height:     {stack.layer_height:.6f} mm")
+    print(f"Maximum interface error: {stack.max_interface_error:.3e} mm")
     print(f"Saved four-layer stack:  {output_path}")
 
     assembly.draw(

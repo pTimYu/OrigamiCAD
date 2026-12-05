@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import copy
+from collections.abc import Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
 from itertools import combinations
@@ -24,12 +25,85 @@ ConstraintKind = Literal[
     "dihedral_signed_increment",
 ]
 
-@dataclass
 class Point3D:
-    id: str
-    x: float
-    y: float
-    z: float
+    """One point of a :class:`Cadder` model.
+
+    A point is a view of its row in the model's coordinate array: reading or
+    assigning ``x``, ``y``, or ``z`` reads or writes that array. Add points
+    with :meth:`Cadder.add_point` and read them through ``model.points``.
+    """
+
+    __slots__ = ("_model", "id")
+
+    def __init__(self, model: Cadder, point_id: str):
+        self._model = model
+        self.id = point_id
+
+    def _offset(self) -> int:
+        try:
+            return 3 * self._model._point_index[self.id]
+        except KeyError:
+            raise KeyError(f"Point '{self.id}' is no longer in the model.") from None
+
+    @property
+    def x(self) -> float:
+        return float(self._model._buffer[self._offset()])
+
+    @x.setter
+    def x(self, value: float) -> None:
+        self._model._buffer[self._offset()] = value
+
+    @property
+    def y(self) -> float:
+        return float(self._model._buffer[self._offset() + 1])
+
+    @y.setter
+    def y(self, value: float) -> None:
+        self._model._buffer[self._offset() + 1] = value
+
+    @property
+    def z(self) -> float:
+        return float(self._model._buffer[self._offset() + 2])
+
+    @z.setter
+    def z(self, value: float) -> None:
+        self._model._buffer[self._offset() + 2] = value
+
+    def __repr__(self) -> str:
+        return f"Point3D(id={self.id!r}, x={self.x!r}, y={self.y!r}, z={self.z!r})"
+
+    def __eq__(self, other) -> bool:
+        if not isinstance(other, Point3D):
+            return NotImplemented
+        return (self.id, self.x, self.y, self.z) == (other.id, other.x, other.y, other.z)
+
+    __hash__ = None
+
+
+class _PointMapping(Mapping):
+    """Read-only view of a model's points by ID; add points with ``add_point``."""
+
+    __slots__ = ("_model",)
+
+    def __init__(self, model: Cadder):
+        self._model = model
+
+    def __getitem__(self, point_id: str) -> Point3D:
+        if point_id not in self._model._point_index:
+            raise KeyError(point_id)
+        return Point3D(self._model, point_id)
+
+    def __iter__(self):
+        return iter(self._model._point_ids)
+
+    def __len__(self) -> int:
+        return len(self._model._point_ids)
+
+    def __contains__(self, point_id) -> bool:
+        return point_id in self._model._point_index
+
+    def __repr__(self) -> str:
+        return f"<points of a model: {len(self)}>"
 
 
 @dataclass
@@ -52,6 +126,10 @@ class SolveReport:
     mobility: int
     x: np.ndarray
 
+# Top-level entries of the 3D JSON format that the core itself reads.
+MODEL_JSON_KEYS = frozenset({"metadata", "points", "lines", "surfaces", "surface_holes"})
+
+
 class Cadder(CadVisualizationMixin):
     """
     Constraint-based kinematic model for origami/cellular structures.
@@ -65,16 +143,21 @@ class Cadder(CadVisualizationMixin):
 
     def __init__(self, unit: str = "mm"):
         self.unit = str(unit)
-        self.points: Dict[str, Point3D] = {}
+        # Coordinates of all points in one array [x0, y0, z0, x1, ...]. The
+        # array may be longer than needed so that add_point() grows it rarely.
+        self._point_ids: list[str] = []
+        self._point_index: dict[str, int] = {}
+        self._buffer = np.zeros(0)
         self.lines: dict = {}
         self.surfaces: dict = {}
         # Optional inner boundary loops for panel faces. Each key is a surface
         # ID and each value is a list of loops containing point IDs.
         self.surface_holes: dict[str, list[list[str]]] = {}
         self.constraints: Dict[str, Constraint] = {}
-
-        self.hex_units = []
-        self.hex_creases: dict[str, dict] = {}
+        # Data of the pattern family that made this model, such as the
+        # hexagon unit cells. It travels with the model through conversions,
+        # copies, and JSON files; the core does not interpret it.
+        self.attrs: dict = {}
 
         self._constraint_count = 0
         self._bar_constraint_index = None
@@ -91,19 +174,21 @@ class Cadder(CadVisualizationMixin):
         2D points are lifted into 3D by setting z = 0.
         """
         model = cls(unit=getattr(drawer, "unit", "mm"))
-
-        for pid, point in drawer.points.items():
-            model.add_point(pid, point.x, point.y, 0.0)
+        model._set_points(
+            drawer.points,
+            [(point.x, point.y, 0.0) for point in drawer.points.values()],
+        )
 
         metadata = drawer.to_dict()
         model.lines = metadata["lines"]
-        model.surfaces = metadata["surfaces"]
+        model.surfaces = {
+            sid: {"vertices": list(surface["vertices"])}
+            for sid, surface in metadata["surfaces"].items()
+        }
         model.surface_holes = copy.deepcopy(
             getattr(drawer, "surface_holes", {})
         )
-
-        from ..patterns.hexagon.metadata import load_hex_metadata
-        load_hex_metadata(model, metadata)
+        model.attrs = copy.deepcopy(drawer.attrs)
 
         return model
 
@@ -119,16 +204,18 @@ class Cadder(CadVisualizationMixin):
                 raise ValueError(
                     f"Point '{pid}' must have 3 coordinates [x, y, z]."
                 )
-
-            model.add_point(pid, coords[0], coords[1], coords[2])
+        model._set_points(metadata["points"], list(metadata["points"].values()))
 
         model.lines = metadata.get("lines", {})
         model.surfaces = metadata.get("surfaces", {})
         model.surface_holes = copy.deepcopy(
             metadata.get("surface_holes", {})
         )
-        from ..patterns.hexagon.metadata import load_hex_metadata
-        load_hex_metadata(model, metadata)
+        # Every other top-level entry belongs to the pattern family.
+        model.attrs = {
+            key: copy.deepcopy(value) for key, value in metadata.items()
+            if key not in MODEL_JSON_KEYS
+        }
 
         return model
 
@@ -166,8 +253,7 @@ class Cadder(CadVisualizationMixin):
                 vertices=self._surface_vertices(surface_id),
             )
 
-        drawer.hex_units = copy.deepcopy(self.hex_units)
-        drawer.hex_creases = copy.deepcopy(self.hex_creases)
+        drawer.attrs = copy.deepcopy(self.attrs)
         drawer.surface_holes = copy.deepcopy(self.surface_holes)
         drawer._point_count = len(drawer.points)
         drawer._line_count = len(drawer.lines)
@@ -179,68 +265,120 @@ class Cadder(CadVisualizationMixin):
     # Basic data handling
     # ------------------------------------------------------------
 
+    @property
+    def points(self) -> Mapping[str, Point3D]:
+        """Points by ID; each point reads and writes the coordinate array.
+
+        The mapping itself is read-only: add points with :meth:`add_point`.
+        """
+        return _PointMapping(self)
+
     def add_point(self, point_id: str, x: float, y: float, z: float) -> None:
-        if point_id in self.points:
+        if point_id in self._point_index:
             raise ValueError(f"Point '{point_id}' already exists.")
 
-        self.points[point_id] = Point3D(
-            id=point_id,
-            x=float(x),
-            y=float(y),
-            z=float(z),
-        )
+        count = len(self._point_ids)
+        if 3 * (count + 1) > self._buffer.size:
+            # Grow geometrically so that adding points one by one stays linear.
+            grown = np.zeros(max(3 * (count + 1), 2 * self._buffer.size, 24))
+            grown[: 3 * count] = self._buffer[: 3 * count]
+            self._buffer = grown
+        self._buffer[3 * count: 3 * count + 3] = (float(x), float(y), float(z))
+        self._point_index[point_id] = count
+        self._point_ids.append(point_id)
 
-    def point_ids(self) -> List[str]:
-        return list(self.points.keys())
+    @property
+    def point_ids(self) -> tuple[str, ...]:
+        """Point IDs in coordinate order."""
+        return tuple(self._point_ids)
 
+    @property
     def num_points(self) -> int:
-        return len(self.points)
+        return len(self._point_ids)
 
+    @property
     def num_variables(self) -> int:
-        return 3 * self.num_points()
+        """Length of the coordinate vector: three per point."""
+        return 3 * self.num_points
 
-    def get_coordinate_vector(self) -> np.ndarray:
+    @property
+    def coordinate_vector(self) -> np.ndarray:
+        """All coordinates as one vector ``[x0, y0, z0, x1, y1, z1, ...]``.
+
+        This is the model's storage, not a copy: writing into it moves the
+        points, and :attr:`coordinates` shows the same memory as an (N, 3)
+        array. It is the vector the solvers, ``residual_vector(X)``, and the
+        Jacobian columns use. Assigning a vector or an (N, 3) array with the
+        same number of values replaces every coordinate. Adding a point
+        reallocates the storage, so arrays taken earlier no longer follow the
+        model, as with ``np.append``. Use ``.copy()`` to keep a snapshot.
         """
-        Return all point coordinates as one vector:
+        return self._buffer[: 3 * len(self._point_ids)]
 
-            X = [x0, y0, z0, x1, y1, z1, ...]
+    @coordinate_vector.setter
+    def coordinate_vector(self, values) -> None:
+        self._assign_coordinates(values)
+
+    @property
+    def coordinates(self) -> np.ndarray:
+        """All coordinates as an (N, 3) array; row ``i`` is ``point_ids[i]``.
+
+        A view of the same storage as :attr:`coordinate_vector`, so
+        ``model.coordinates[:, 2] += 1.0`` raises the whole model.
         """
-        values = []
+        return self.coordinate_vector.reshape(-1, 3)
 
-        for pid in self.point_ids():
-            p = self.points[pid]
-            values.extend([p.x, p.y, p.z])
+    @coordinates.setter
+    def coordinates(self, values) -> None:
+        self._assign_coordinates(values)
 
-        return np.array(values, dtype=float)
-
-    def set_coordinate_vector(self, X: np.ndarray) -> None:
-        """
-        Update all point coordinates from one vector.
-        """
-        X = np.asarray(X, dtype=float)
-
-        expected_size = self.num_variables()
-
-        if X.size != expected_size:
+    def _assign_coordinates(self, values) -> None:
+        values = np.asarray(values, dtype=float)
+        expected = 3 * len(self._point_ids)
+        if values.size != expected:
             raise ValueError(
-                f"Expected coordinate vector of size {expected_size}, "
-                f"but got {X.size}."
+                f"Expected {expected} coordinate values, but got {values.size}."
             )
+        self._buffer[:expected] = values.reshape(-1)
 
-        for i, pid in enumerate(self.point_ids()):
-            self.points[pid].x = X[3 * i + 0]
-            self.points[pid].y = X[3 * i + 1]
-            self.points[pid].z = X[3 * i + 2]
+    def _set_points(self, point_ids, coordinates) -> None:
+        """Replace all points with ``point_ids`` at ``coordinates``, (N, 3)."""
+        point_ids = list(point_ids)
+        index = {pid: i for i, pid in enumerate(point_ids)}
+        if len(index) != len(point_ids):
+            raise ValueError("Point IDs must be unique.")
+        xyz = np.array(coordinates, dtype=float).reshape(len(point_ids), 3)
+        self._point_ids, self._point_index, self._buffer = point_ids, index, xyz.ravel()
+
+    def _select_points(self, point_ids) -> None:
+        """Keep only ``point_ids``, in that order, with their coordinates."""
+        point_ids = list(point_ids)
+        rows = [self._point_index[pid] for pid in point_ids]
+        self._set_points(point_ids, self.coordinates[rows])
+
+    def copy(self) -> "Cadder":
+        """Return an independent copy, like ``ndarray.copy()``."""
+        return copy.deepcopy(self)
+
+    def _copy_with_own_points(self) -> "Cadder":
+        """A shallow copy that shares topology but owns its point storage."""
+        work = copy.copy(self)
+        work._point_ids = list(self._point_ids)
+        work._point_index = dict(self._point_index)
+        work._buffer = self._buffer.copy()
+        # Entries may be rebound on the copy (for example when metadata is
+        # normalized); the caller's dictionary must not see that.
+        work.attrs = dict(self.attrs)
+        return work
 
     def point_array(self, point_id: str) -> np.ndarray:
         """
         Return one point coordinate as numpy array [x, y, z].
         """
-        if point_id not in self.points:
+        index = self._point_index.get(point_id)
+        if index is None:
             raise ValueError(f"Point '{point_id}' does not exist.")
-
-        p = self.points[point_id]
-        return np.array([p.x, p.y, p.z], dtype=float)
+        return self._buffer[3 * index: 3 * index + 3].copy()
 
     # ------------------------------------------------------------
     # Dihedral Angle Calculation
@@ -563,7 +701,7 @@ class Cadder(CadVisualizationMixin):
     ) -> csr_matrix | np.ndarray:
         """Build the analytic residual Jacobian; see :class:`JacobianBuilder`.
 
-        Rows match residual_vector(), columns match get_coordinate_vector().
+        Rows match residual_vector(), columns match coordinate_vector.
         Supplied coordinates are evaluated without modifying this model.
         """
         return JacobianBuilder(self).build(X, sparse=sparse)
@@ -598,7 +736,7 @@ class Cadder(CadVisualizationMixin):
             mobility = number of variables - rank(J)
         """
         rank = self.constraint_rank(tol=tol)
-        return self.num_variables() - rank
+        return self.num_variables - rank
 
     # ------------------------------------------------------------
     # Solver
@@ -623,7 +761,7 @@ class Cadder(CadVisualizationMixin):
             X0:
                 Initial guess. If None, use current model coordinates.
             update_model:
-                If True, update self.points using the solved coordinates.
+                If True, write the solved coordinates into the model.
             tol:
                 Stopping tolerance, applied as SciPy's ``ftol``, ``xtol``,
                 and ``gtol``.
@@ -660,11 +798,11 @@ class Cadder(CadVisualizationMixin):
             raise ValueError("linear_solver must be 'direct' or 'lsmr'.")
 
         if X0 is None:
-            X0 = self.get_coordinate_vector()
+            X0 = self.coordinate_vector.copy()
         X0 = np.asarray(X0, dtype=float)
-        if X0.size != self.num_variables():
+        if X0.size != self.num_variables:
             raise ValueError(
-                f"Expected X0 size {self.num_variables()}, but got {X0.size}."
+                f"Expected X0 size {self.num_variables}, but got {X0.size}."
             )
 
         builder = JacobianBuilder(self)
@@ -693,10 +831,10 @@ class Cadder(CadVisualizationMixin):
         if compute_rank:
             # The solver already evaluated this Jacobian at the solution.
             rank = int(np.linalg.matrix_rank(result.jac.toarray(), tol=rank_tol))
-            mobility = self.num_variables() - rank
+            mobility = self.num_variables - rank
 
         if update_model:
-            self.set_coordinate_vector(result.x)
+            self.coordinate_vector = result.x
 
         return SolveReport(
             success=bool(result.success),

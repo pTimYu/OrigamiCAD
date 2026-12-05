@@ -1,7 +1,7 @@
 from pathlib import Path
 
-from origamicad import Cadder, TwoDDrawer
-from origamicad.patterns.hexagon import build_packaging, solve_kinematics
+from origamicad import Cadder
+from origamicad.patterns.hexagon import fold, hex_rectangle
 
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
@@ -9,16 +9,8 @@ DXF_PATH = OUTPUT_DIR / "hexagon_projection_130deg_2243.dxf"
 
 
 def main() -> None:
-    pattern = TwoDDrawer(unit="mm", point_tol=1e-6)
-    build_packaging(pattern, l=15, alpha=2, beta=2, gamma=4, delta=3,enable_left_open=False)
-
-    model = Cadder.from_drawer(pattern)
-
-    solve_kinematics(
-        model,
-        final_dihedral=130,
-        tol=1e-10,
-    )
+    pattern = hex_rectangle(l=15, alpha=2, beta=2, gamma=4, delta=3, enable_left_open=False)
+    model = fold(Cadder.from_drawer(pattern), final_dihedral=130, tol=1e-10).model
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     saved_path = model.save_xy_dxf(
