@@ -782,19 +782,24 @@ class Cadder(CadVisualizationMixin):
             separate_layer_parts=separate_layer_parts,
         )
 
+    def save_sat(self, filename: str) -> None:
+        """Save the panels as one zero-thickness ACIS SAT sheet.
+
+        The panels must form one connected open sheet. Adjacent coplanar
+        panels merge into one face, and hole punches become inner loops.
+        """
+        from ..io.cad_export import save_sat
+
+        save_sat(self, filename)
+
     def save_cad(
         self,
         filename: str,
         thickness: float = 0.0,
         *,
         separate_layer_parts: bool = False,
-        solidworks_single_surface: bool = False,
     ) -> None:
-        """Export JSON, STL, STEP, or a single ACIS SAT sheet.
-
-        Use ``solidworks_single_surface=True`` with a ``.sat`` filename to
-        export one connected, zero-thickness sheet for SOLIDWORKS.
-        """
+        """Export JSON, STL, STEP, or ACIS SAT based on the filename extension."""
         from ..io.cad_export import save_cad
 
         save_cad(
@@ -802,7 +807,6 @@ class Cadder(CadVisualizationMixin):
             filename,
             thickness=thickness,
             separate_layer_parts=separate_layer_parts,
-            solidworks_single_surface=solidworks_single_surface,
         )
 
     def save_xy_dxf(self, filename: str, point_tol: float = 1e-9, **dxf_options):

@@ -117,7 +117,7 @@ Export a folded model as one zero-thickness ACIS surface using OrigamiCAD's
 existing Python dependencies:
 
 ```python
-model.save_cad("folded.sat", solidworks_single_surface=True)
+model.save_sat("folded.sat")  # or model.save_cad("folded.sat")
 ```
 
 SAT export requires one connected open sheet of planar panels with
@@ -201,10 +201,11 @@ call `layout_sheet` with the same layout arguments and inspect
 Export requires all numbered requests to fit unless you pass `allow_partial=True`.
 
 The layout searches actual outer cut contours at the permitted `rotations_deg`
-and can mirror individual copies. Pass `allow_mirror=False` to keep the original
-handedness. A mirrored placement reports `mirrored=True` and reflects the
-source x coordinate before rotation. The search is heuristic, and the reported
-footprint coverage includes reserved holes and cavities.
+and can flip individual copies face-down. A flipped copy is mirrored and its
+mountain and valley creases are exchanged, so it folds into the same part with
+the back of the stock facing up. Pass `allow_flip=False` to keep every copy
+face-up. A flipped placement reports `flipped=True`. The search is heuristic,
+and the reported footprint coverage includes reserved holes and cavities.
 `spacing_mm` defaults to 0, so touching patterns can share a single cut.
 Positive spacing keeps the contours apart. The millimetre DXF puts outlines
 and hole cuts on `CUT_SIDE` and creases on `CREASE_MOUNTAIN` and `CREASE_VALLEY`.

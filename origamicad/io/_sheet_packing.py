@@ -3,7 +3,7 @@ from __future__ import annotations
 import heapq
 from collections.abc import Callable, Iterator, Sequence
 from dataclasses import dataclass, field
-from functools import lru_cache
+from functools import cache
 from itertools import product
 from math import fsum
 
@@ -24,7 +24,7 @@ class _Placement:
     rotation: float
     translation: _Point
     geometry: _Polygon
-    mirrored: bool = False
+    flipped: bool = False
 
 
 @dataclass(frozen=True, eq=False)
@@ -36,7 +36,7 @@ class _Orientation:
     width: float
     height: float
     vertices: tuple[_Point, ...]
-    mirrored: bool = False
+    flipped: bool = False
 
 
 @dataclass(frozen=True)
@@ -85,13 +85,14 @@ def pack_sheet(
     margin: float,
     spacing: float,
     rotations: Sequence[float],
-    allow_mirror: bool = False,
+    allow_flip: bool = False,
 ) -> tuple[_Placement, ...]:
     """Pack prepared millimetre silhouettes inside a rectangular sheet.
 
     Compare deterministic scans from different sheet corners, with alternate
-    rotation priorities to expose different rows and columns. Try reflected
-    copies when permitted and prefer the unreflected layout on ties.
+    rotation priorities to expose different rows and columns. Try flipped
+    (reflected) silhouettes when permitted and prefer the layout without
+    flips on ties.
     """
     active = [index for index, quantity in enumerate(quantities) if quantity != 0]
     if not active:
@@ -99,7 +100,7 @@ def pack_sheet(
     usable_width, usable_height = width - 2 * margin, height - 2 * margin
     orientations = [
         _make_orientations(
-            outline, index, rotations, usable_width, usable_height, allow_mirror=allow_mirror,
+            outline, index, rotations, usable_width, usable_height, allow_flip=allow_flip,
         )
         if quantities[index] != 0 else []
         for index, outline in enumerate(outlines)
@@ -109,15 +110,17 @@ def pack_sheet(
     request_count = sum(quantity or 0 for quantity in quantities)
     has_fill = any(quantities[index] is None for index in active)
 
-    @lru_cache(maxsize=256)
+    # The cache lives for one call; every orientation pair is reused across the
+    # sweep strategies, so evicting entries only repeats the contact search.
+    @cache
     def contacts(fixed: _Orientation, moving: _Orientation) -> tuple[_Point, ...]:
         return _contact_offsets(fixed, moving, spacing)
 
     best = ()
     best_score = (-1, 0.0, 0)
-    unreflected = [[item for item in choices if not item.mirrored] for choices in orientations]
+    face_up = [[item for item in choices if not item.flipped] for choices in orientations]
     orientation_groups = (
-        (unreflected, orientations) if unreflected != orientations else (orientations,)
+        (face_up, orientations) if face_up != orientations else (orientations,)
     )
     for group in orientation_groups:
         for priority, ordered, sweep in _sweep_strategies(group, active, areas):
@@ -187,14 +190,14 @@ def _make_orientations(
     width: float,
     height: float,
     *,
-    allow_mirror: bool = False,
+    allow_flip: bool = False,
 ) -> list[_Orientation]:
     orientations = []
     normalized = []
     versions = [(outline, False)]
-    if allow_mirror:
+    if allow_flip:
         versions.append((scale(outline, xfact=-1.0, origin=(0.0, 0.0)), True))
-    for (source, mirrored), angle in product(versions, rotations):
+    for (source, flipped), angle in product(versions, rotations):
         oriented = rotate(source, angle, origin=(0.0, 0.0))
         xmin, ymin, xmax, ymax = oriented.bounds
         size_x, size_y = xmax - xmin, ymax - ymin
@@ -207,7 +210,7 @@ def _make_orientations(
         normalized.append(canonical)
         orientations.append(_Orientation(
             index, angle, (-xmin, -ymin), geometry, size_x, size_y,
-            _contact_vertices(geometry), mirrored,
+            _contact_vertices(geometry), flipped,
         ))
     return orientations
 
@@ -320,7 +323,7 @@ def _pack_direction(
         offset_x, offset_y = orientation.offset
         placed.append(_Placement(
             index, orientation.rotation, (x + offset_x, y + offset_y), geometry,
-            orientation.mirrored,
+            orientation.flipped,
         ))
         neighbors.append((orientation, x, y))
         occupied.append(geometry)

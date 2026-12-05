@@ -2,7 +2,8 @@
 
 STL is written as a triangle mesh. STEP writes planar BREP faces as connected
 surface shells or as separate thickened panel solids, without a CAD kernel.
-SAT writes one connected sheet of planar BREP faces.
+SAT writes one connected sheet of planar BREP faces. Both merge adjacent
+coplanar panels of a zero-thickness sheet into single faces.
 """
 
 from __future__ import annotations
@@ -12,12 +13,12 @@ from datetime import datetime, timezone
 import json
 from pathlib import Path
 import re
-from tempfile import TemporaryDirectory
 from typing import Any, Iterable
 
 import numpy as np
 
 from .._validation import finite
+from ._units import length_unit, mm_per_unit
 
 HoleLoopGeometry = tuple[tuple[str, ...], np.ndarray]
 PanelGeometry = tuple[
@@ -157,7 +158,7 @@ def save_step(
         f"PRODUCT_DEFINITION_CONTEXT('part definition',{app},'design')"
     )
 
-    length_unit = step.add(_step_length_unit(model.unit))
+    length_unit_ref = _step_length_unit(step, model.unit)
     angle_unit = step.add(
         "(NAMED_UNIT(*) PLANE_ANGLE_UNIT() SI_UNIT($,.RADIAN.))"
     )
@@ -166,13 +167,13 @@ def save_step(
     )
     uncertainty = step.add(
         "UNCERTAINTY_MEASURE_WITH_UNIT("
-        f"LENGTH_MEASURE({_step_number(_STEP_LENGTH_TOLERANCE)}),{length_unit},"
+        f"LENGTH_MEASURE({_step_number(_STEP_LENGTH_TOLERANCE)}),{length_unit_ref},"
         "'distance_accuracy_value','confusion accuracy')"
     )
     context = step.add(
         "(GEOMETRIC_REPRESENTATION_CONTEXT(3) "
         f"GLOBAL_UNCERTAINTY_ASSIGNED_CONTEXT(({uncertainty})) "
-        f"GLOBAL_UNIT_ASSIGNED_CONTEXT(({length_unit},{angle_unit},{solid_angle_unit})) "
+        f"GLOBAL_UNIT_ASSIGNED_CONTEXT(({length_unit_ref},{angle_unit},{solid_angle_unit})) "
         "REPRESENTATION_CONTEXT('','3D'))"
     )
 
@@ -229,49 +230,49 @@ def save_step(
     return path
 
 
+def save_sat(model, filename: str | Path) -> Path:
+    """Write the panels as one zero-thickness ACIS SAT sheet body.
+
+    The panels must form one connected, orientable, open sheet through
+    shared model edges. Adjacent coplanar panels merge into single faces,
+    fold edges remain shared between faces, and hole punches become inner
+    loops. The file stores millimetre coordinates.
+    """
+    from ._sat_surface import write_sat_surface
+
+    try:
+        (sheet,) = _panel_shell_groups(
+            list(_panel_geometry(model)), require_single_shell=True
+        )
+    except ValueError as exc:
+        raise ValueError(f"SAT export requires one connected sheet of panels. {exc}") from exc
+    coordinates, outer_loops, face_names, inner_loops = _shell_geometry(sheet)
+    if _is_closed_shell(outer_loops, inner_loops):
+        raise ValueError(
+            "SAT export requires an open sheet; the panels form a closed surface."
+        )
+    outer_loops, _, inner_loops = _merge_coplanar_faces(
+        coordinates, outer_loops, face_names, inner_loops
+    )
+    return write_sat_surface(
+        Path(filename), coordinates, outer_loops, inner_loops, model.unit
+    )
+
+
 def save_cad(
     model,
     filename: str | Path,
     thickness: float = 0.0,
     *,
     separate_layer_parts: bool = False,
-    solidworks_single_surface: bool = False,
 ) -> Path:
-    """Select JSON, STL, STEP, or opt-in ACIS SAT export by extension.
+    """Select JSON, STL, STEP, or ACIS SAT export by the filename extension.
 
-    ``separate_layer_parts`` is available only for STEP output.
-    ``solidworks_single_surface=True`` writes a single connected,
-    zero-thickness sheet to an ACIS ``.sat`` file.
+    ``separate_layer_parts`` is available only for STEP output. SAT output
+    is always one zero-thickness sheet; see :func:`save_sat`.
     """
     path = Path(filename)
     extension = path.suffix.lower()
-    if not isinstance(solidworks_single_surface, bool):
-        raise ValueError("solidworks_single_surface must be a boolean.")
-    if solidworks_single_surface:
-        if extension != ".sat":
-            raise ValueError("solidworks_single_surface=True requires a .sat filename.")
-        if finite("thickness", thickness, nonnegative=True) != 0 or separate_layer_parts:
-            raise ValueError(
-                "solidworks_single_surface=True requires thickness=0 "
-                "and separate_layer_parts=False."
-            )
-        from ._sat_surface import write_sat_surface
-
-        try:
-            (sheet,) = _panel_shell_groups(list(_panel_geometry(model)), require_single_shell=True)
-        except ValueError as exc:
-            raise ValueError(f"SAT export requires one connected manifold sheet. {exc}") from exc
-        coordinates, outer_loops, _, inner_loops = _shell_geometry(sheet)
-        if _is_closed_shell(outer_loops, inner_loops):
-            raise ValueError("Single-surface SAT export requires an open sheet.")
-        destination = path.absolute()
-        with TemporaryDirectory(prefix="origamicad_", dir=destination.parent) as directory:
-            result = Path(directory) / "surface.sat"
-            write_sat_surface(result, coordinates, outer_loops, inner_loops, model.unit)
-            result.replace(destination)
-        return path
-    if extension == ".sat":
-        raise ValueError("ACIS .sat export requires solidworks_single_surface=True.")
     if separate_layer_parts and extension not in {".step", ".stp"}:
         raise ValueError(
             "separate_layer_parts is supported only for STEP output."
@@ -287,6 +288,10 @@ def save_cad(
             thickness=thickness,
             separate_layer_parts=separate_layer_parts,
         )
+    if extension == ".sat":
+        if finite("thickness", thickness, nonnegative=True) != 0.0:
+            raise ValueError("SAT export writes a zero-thickness sheet; use thickness=0.")
+        return save_sat(model, path)
     raise ValueError("Output extension must be .json, .stl, .step, .stp, or .sat.")
 
 
@@ -390,7 +395,14 @@ def _step_panel_representation(
 
     if thickness == 0.0:
         shells = []
-        groups = _panel_shell_groups(panels, require_single_shell=separate_layer_parts)
+        try:
+            groups = _panel_shell_groups(
+                panels, require_single_shell=separate_layer_parts
+            )
+        except ValueError as exc:
+            if separate_layer_parts:
+                raise ValueError(f"{representation_name}: {exc}") from exc
+            raise
         for group in groups:
             coordinates, face_indices, face_names, face_inner_indices = (
                 _shell_geometry(group)
@@ -478,7 +490,7 @@ def _panel_shell_groups(
 ) -> list[list[PanelGeometry]]:
     """Group panels with shared edges and orient them consistently."""
     if require_single_shell and not panels:
-        raise ValueError("A connected STEP shell requires at least one panel.")
+        raise ValueError("A connected shell requires at least one panel.")
 
     edge_occurrences: dict[
         tuple[str, str],
@@ -507,8 +519,8 @@ def _panel_shell_groups(
         if len(occurrences) > 2:
             if require_single_shell:
                 raise ValueError(
-                    "Cannot create a manifold layer shell because edge "
-                    f"{edge!r} belongs to {len(occurrences)} panels."
+                    f"Edge {edge!r} belongs to {len(occurrences)} panels, so "
+                    "the panels cannot form a manifold shell."
                 )
             branch_faces.update(index for index, _ in occurrences)
         if len(occurrences) == 2:
@@ -527,8 +539,8 @@ def _panel_shell_groups(
                 panel[0] for index, panel in enumerate(panels) if index not in flips
             ]
             raise ValueError(
-                "Each exported layer must be connected through shared panel "
-                f"edges; disconnected panels include {disconnected[:5]}."
+                "The panels must be connected through shared edges; "
+                f"disconnected panels include {disconnected[:5]}."
             )
 
         flips[first_face] = False
@@ -548,7 +560,7 @@ def _panel_shell_groups(
 
         if not orientable or not branch_faces.isdisjoint(component):
             if require_single_shell:
-                raise ValueError("Layer panels do not form an orientable STEP shell.")
+                raise ValueError("The panels do not form an orientable shell.")
             # Preserve the panel surfaces when their shared edges cannot form a manifold.
             groups.extend([panels[index]] for index in sorted(component))
             continue
@@ -907,25 +919,31 @@ def _refs(references: Iterable[str]) -> str:
     return ",".join(references)
 
 
-def _step_length_unit(unit: str) -> str:
-    prefixes = {
-        "m": "$",
-        "meter": "$",
-        "metre": "$",
-        "mm": ".MILLI.",
-        "millimeter": ".MILLI.",
-        "millimetre": ".MILLI.",
-        "cm": ".CENTI.",
-        "centimeter": ".CENTI.",
-        "centimetre": ".CENTI.",
-    }
-    key = str(unit).strip().lower()
-    if key not in prefixes:
-        raise ValueError(
-            "Native STEP export supports metre, centimetre, and millimetre "
-            f"coordinates; got unit={unit!r}."
+_STEP_SI_PREFIXES = {"mm": ".MILLI.", "cm": ".CENTI.", "m": "$", "km": ".KILO."}
+_STEP_CONVERSION_UNITS = {"in": "INCH", "ft": "FOOT", "yd": "YARD", "mi": "MILE"}
+
+
+def _step_length_unit(step, unit: str) -> str:
+    """Add the STEP length unit for ``unit`` and return its reference.
+
+    Metric units are SI units. Imperial units are conversion-based units
+    defined in millimetres, as CAD systems write inch-based STEP files.
+    """
+    unit = length_unit(unit)
+    if unit in _STEP_SI_PREFIXES:
+        return step.add(
+            f"(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT({_STEP_SI_PREFIXES[unit]},.METRE.))"
         )
-    return f"(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT({prefixes[key]},.METRE.))"
+    millimetre = step.add("(LENGTH_UNIT() NAMED_UNIT(*) SI_UNIT(.MILLI.,.METRE.))")
+    measure = step.add(
+        "LENGTH_MEASURE_WITH_UNIT("
+        f"LENGTH_MEASURE({_step_number(mm_per_unit(unit))}),{millimetre})"
+    )
+    exponents = step.add("DIMENSIONAL_EXPONENTS(1.,0.,0.,0.,0.,0.,0.)")
+    return step.add(
+        f"(CONVERSION_BASED_UNIT('{_STEP_CONVERSION_UNITS[unit]}',{measure}) "
+        f"LENGTH_UNIT() NAMED_UNIT({exponents}))"
+    )
 
 
 class _StepFile:

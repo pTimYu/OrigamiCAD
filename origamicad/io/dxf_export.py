@@ -7,9 +7,10 @@ from pathlib import Path
 from typing import Literal
 
 import ezdxf
-from ezdxf import bbox, units
+from ezdxf import bbox, units, zoom
 
 from .._validation import finite
+from ._units import dxf_unit_code
 
 
 CreaseStyle = Literal["solid", "dashed"] | list[object] | tuple[object, ...]
@@ -66,15 +67,10 @@ def dxf_string_from_metadata(
         raise ValueError("connecting_dots must be a boolean.")
 
     source_unit = metadata.get("metadata", {}).get("unit", "mm")
-    document_unit = _dxf_unit(source_unit)
+    document_unit = dxf_unit_code(source_unit)
     points = metadata.get("points", {})
     lines = metadata.get("lines", {})
 
-    document = ezdxf.new("R2000", setup=False, units=document_unit)
-    dash_length = _DASH_LENGTH_MM * units.conversion_factor(
-        units.MM,
-        document_unit,
-    )
     connecting_dot_data = None
     if connecting_dots and include_side:
         connecting_dot_data = _create_connecting_dots(
@@ -83,24 +79,14 @@ def dxf_string_from_metadata(
             * units.conversion_factor(units.MM, document_unit),
             coverage=_CONNECTING_DOT_COVERAGE,
         )
-    document.linetypes.add(
-        "DASHED",
-        pattern=[
-            2.0 * dash_length,
-            dash_length,
-            -dash_length,
-        ],
-        description="Dashed __ __ __",
-    )
-    for layer, color, linetype in _layer_defs(
+    document = _new_document(
+        source_unit,
         crease_style_spec,
         include_creases=include_creases,
         include_construction=include_construction,
         include_rigid=include_rigid,
         include_side=include_side,
-    ):
-        document.layers.add(layer, color=color, linetype=linetype)
-
+    )
     modelspace = document.modelspace()
 
     for line_id, line in lines.items():
@@ -130,29 +116,7 @@ def dxf_string_from_metadata(
             raise ValueError(
                 f"Line '{line_id}' references missing point(s): {start}, {end}."
             )
-
-        if (
-            kind in {"valley", "mountain"}
-            and crease_style_spec.name == "real dashed"
-        ):
-            assert crease_style_spec.dash_length is not None
-            assert crease_style_spec.gap_length is not None
-            for dash_start, dash_end in _real_dash_segments(
-                points[start],
-                points[end],
-                dash_length=crease_style_spec.dash_length,
-                gap_length=crease_style_spec.gap_length,
-            ):
-                _add_line_entity(
-                    modelspace,
-                    dash_start,
-                    dash_end,
-                    kind,
-                    crease_style_spec,
-                )
-            continue
-
-        _add_line_entity(
+        _add_line_entities(
             modelspace,
             points[start],
             points[end],
@@ -170,18 +134,113 @@ def dxf_string_from_metadata(
                 crease_style_spec,
             )
 
+    return _document_string(document)
+
+
+def _new_document(
+    unit,
+    crease_style: _CreaseStyleSpec,
+    *,
+    include_creases: bool,
+    include_construction: bool,
+    include_rigid: bool,
+    include_side: bool,
+):
+    """Create an AutoCAD 2000 document with the pattern linetypes and layers."""
+    document_unit = dxf_unit_code(unit)
+    document = ezdxf.new("R2000", setup=False, units=document_unit)
+    dash_length = _DASH_LENGTH_MM * units.conversion_factor(
+        units.MM,
+        document_unit,
+    )
+    document.linetypes.add(
+        "DASHED",
+        pattern=[
+            2.0 * dash_length,
+            dash_length,
+            -dash_length,
+        ],
+        description="Dashed __ __ __",
+    )
+    for layer, color, linetype in _layer_defs(
+        crease_style,
+        include_creases=include_creases,
+        include_construction=include_construction,
+        include_rigid=include_rigid,
+        include_side=include_side,
+    ):
+        document.layers.add(layer, color=color, linetype=linetype)
+    return document
+
+
+def _document_string(document) -> str:
+    """Record the drawing extents and return the DXF text with CRLF endings.
+
+    When it writes, ezdxf copies the modelspace extents and limits into
+    ``$EXTMIN``, ``$EXTMAX``, ``$LIMMIN``, and ``$LIMMAX``, replacing values
+    assigned to the header directly. It skips the extents when a corner is
+    the origin, so the extents are recorded in both places. The active
+    viewport is centred on the drawing so CAD applications open with the
+    geometry in view.
+    """
+    modelspace = document.modelspace()
     extents = bbox.extents(modelspace, fast=True)
     if extents.has_data:
+        modelspace.reset_extents(extents.extmin, extents.extmax)
+        modelspace.reset_limits(extents.extmin.vec2, extents.extmax.vec2)
         document.header["$EXTMIN"] = extents.extmin
         document.header["$EXTMAX"] = extents.extmax
-        document.header["$LIMMIN"] = extents.extmin.vec2
-        document.header["$LIMMAX"] = extents.extmax.vec2
+        if extents.size.x > 0.0 or extents.size.y > 0.0:
+            zoom.center(modelspace, extents.center, extents.size)
 
     stream = io.StringIO()
     document.write(stream, fmt="asc")
     # CRLF is the conventional ASCII DXF line ending and remains the most
     # conservative choice for Windows CAD applications.
     return stream.getvalue().replace("\r\n", "\n").replace("\n", "\r\n")
+
+
+def _add_line_entities(
+    modelspace,
+    start,
+    end,
+    kind: str,
+    crease_style: _CreaseStyleSpec,
+) -> None:
+    """Add one line, split into separate dashes for a real dashed crease."""
+    if kind in {"valley", "mountain"} and crease_style.name == "real dashed":
+        assert crease_style.dash_length is not None
+        assert crease_style.gap_length is not None
+        for dash_start, dash_end in _real_dash_segments(
+            start,
+            end,
+            dash_length=crease_style.dash_length,
+            gap_length=crease_style.gap_length,
+        ):
+            _add_line_entity(modelspace, dash_start, dash_end, kind, crease_style)
+        return
+    _add_line_entity(modelspace, start, end, kind, crease_style)
+
+
+def _add_polyline_entity(
+    modelspace,
+    points,
+    kind: str,
+    crease_style: _CreaseStyleSpec,
+    *,
+    closed: bool,
+) -> None:
+    """Add one LWPOLYLINE through the given points on the layer of ``kind``."""
+    layer, color, linetype = _line_properties(kind, crease_style)
+    modelspace.add_lwpolyline(
+        [_finite_xy(point) for point in points],
+        close=closed,
+        dxfattribs={
+            "layer": layer,
+            "color": color,
+            "linetype": linetype,
+        },
+    )
 
 
 def _add_line_entity(
@@ -244,20 +303,15 @@ def _create_connecting_dots(
             )
         ),
     )
-    outer_length = _path_length(outer_path, points)
-    if outer_length < dot_length:
-        return [], set()
-
-    dot_count = max(1, int(round(outer_length * coverage / dot_length)))
-    dot_count = min(dot_count, _MAX_REAL_DASH_SEGMENTS)
-
-    dot_centers = _dash_centers(
+    outer_length, dot_centers = _connecting_dot_centers(
         outer_path,
         points,
-        outer_length,
-        dot_count,
-        dot_length,
+        dot_length=dot_length,
+        coverage=coverage,
     )
+    if not dot_centers:
+        return [], set()
+
     solid_intervals = []
     solid_start = 0.0
     for center in dot_centers:
@@ -283,6 +337,57 @@ def _create_connecting_dots(
         )
 
     return segments, replaced_line_ids
+
+
+def _connecting_dot_centers(
+    path: list[tuple[str, str]],
+    points: dict,
+    *,
+    dot_length: float,
+    coverage: float,
+) -> tuple[float, list[float]]:
+    """Return a loop's length and the arc-length centres of its blank dots."""
+    path_length = _path_length(path, points)
+    if path_length < dot_length:
+        return path_length, []
+
+    dot_count = max(1, int(round(path_length * coverage / dot_length)))
+    dot_count = min(dot_count, _MAX_REAL_DASH_SEGMENTS)
+    return path_length, _dash_centers(
+        path,
+        points,
+        path_length,
+        dot_count,
+        dot_length,
+    )
+
+
+def _loop_gap_segments(
+    loop,
+    *,
+    dot_length: float,
+    coverage: float,
+) -> list[tuple[tuple[float, float], tuple[float, float]]]:
+    """Return the blank connecting-dot segments of one closed polygon loop.
+
+    ``loop`` lists each vertex once. The gaps follow ``connecting_dots``:
+    their total length covers about ``coverage`` of the perimeter, and each
+    stays on one straight side whenever the geometry permits it.
+    """
+    points = dict(enumerate(loop))
+    path = [(index, (index + 1) % len(loop)) for index in range(len(loop))]
+    _, centers = _connecting_dot_centers(
+        path,
+        points,
+        dot_length=dot_length,
+        coverage=coverage,
+    )
+    half = 0.5 * dot_length
+    return [
+        segment
+        for center in centers
+        for segment in _path_subsegments(path, points, center - half, center + half)
+    ]
 
 
 def _hole_punch_line_ids(metadata: dict, points: dict) -> set[str]:
@@ -674,39 +779,3 @@ def _finite_xy(coords) -> tuple[float, float]:
         if not math.isfinite(value):
             raise ValueError(f"DXF coordinate must be finite, got {value!r}.")
     return x, y
-
-
-def _dxf_unit(unit: str) -> int:
-    key = str(unit).strip().lower()
-    unit_codes = {
-        "in": units.IN,
-        "inch": units.IN,
-        "inches": units.IN,
-        "ft": units.FT,
-        "foot": units.FT,
-        "feet": units.FT,
-        "mi": units.MI,
-        "mile": units.MI,
-        "miles": units.MI,
-        "mm": units.MM,
-        "millimeter": units.MM,
-        "millimeters": units.MM,
-        "cm": units.CM,
-        "centimeter": units.CM,
-        "centimeters": units.CM,
-        "m": units.M,
-        "meter": units.M,
-        "meters": units.M,
-        "km": units.KM,
-        "kilometer": units.KM,
-        "kilometers": units.KM,
-        "yd": units.YD,
-        "yard": units.YD,
-        "yards": units.YD,
-    }
-    if key not in unit_codes:
-        raise ValueError(
-            "DXF export requires a known length unit; "
-            f"got unit={unit!r}."
-        )
-    return unit_codes[key]

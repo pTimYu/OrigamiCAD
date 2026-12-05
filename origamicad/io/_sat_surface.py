@@ -11,12 +11,9 @@ from ezdxf.math import Vec3
 from ezdxf.render import MeshBuilder
 from shapely.geometry import Polygon
 
+from ._units import mm_per_unit
 
-_MILLIMETRES_PER_UNIT = {
-    "m": 1000.0, "meter": 1000.0, "metre": 1000.0,
-    "cm": 10.0, "centimeter": 10.0, "centimetre": 10.0,
-    "mm": 1.0, "millimeter": 1.0, "millimetre": 1.0,
-}
+
 _PLANAR_TOLERANCE_MM = 1e-6
 
 
@@ -65,13 +62,7 @@ def write_sat_surface(
     unit: str,
 ) -> Path:
     """Write one open sheet with shared edges and oppositely wound inner loops."""
-    try:
-        scale = _MILLIMETRES_PER_UNIT[unit.strip().lower()]
-    except KeyError as exc:
-        raise ValueError(
-            f"SAT export supports metre, centimetre, and millimetre coordinates; got {unit!r}."
-        ) from exc
-    points = coordinates * scale
+    points = coordinates * mm_per_unit(unit)
     if not np.isfinite(points).all():
         raise ValueError("SAT vertices must have finite coordinates.")
 
