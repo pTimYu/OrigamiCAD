@@ -834,6 +834,68 @@ class Cadder(CadVisualizationMixin):
             result[lid] = cid
         return result
 
+    def add_panel_flatness_constraints(self) -> Dict[str, List[str]]:
+        """Keep every panel with four or more corners flat.
+
+        Return {panel ID: [constraint IDs]}. The bar lengths of
+        :meth:`add_panel_rigidity_constraints_from_surfaces` hold such a
+        panel only to second order out of its plane: a corner beyond the
+        first three can leave the plane by about the square root of the
+        residual (micrometres on millimetre panels) while every bar keeps
+        its length. Each such corner gets the constraint
+        ``flat_<panel ID>_<point ID>``. It holds the corner at the angle it
+        has now about an edge of a large triangle of the panel's corners, so
+        a flat panel stays flat to first order. A panel that has these
+        constraints already keeps them and gets no others, so folding again
+        does not add a second set.
+        """
+        result = {}
+        for cid, constraint in self.constraints.items():
+            if constraint.kind == "dihedral_signed_increment" and "flat_panel" in constraint.data:
+                result.setdefault(constraint.data["flat_panel"], []).append(cid)
+        for sid in self.surfaces:
+            vertices = self._surface_vertices(sid)
+            if len(vertices) < 4 or sid in result:
+                continue
+            xyz = np.array([self.point_array(pid) for pid in vertices])
+            # A large triangle: the first corner, the corner farthest from
+            # it, and the corner farthest from the line through those two.
+            offsets = xyz - xyz[0]
+            first = int(np.argmax(np.einsum("ij,ij->i", offsets, offsets)))
+            length2 = float(offsets[first] @ offsets[first])
+            axis = offsets[first] / np.sqrt(length2) if length2 > 0.0 else offsets[first]
+            across = offsets - np.outer(offsets @ axis, axis)
+            span2 = np.einsum("ij,ij->i", across, across)
+            second = int(np.argmax(span2))
+            if not span2[second] > 1e-24 * length2:
+                raise ValueError(f"Panel '{sid}' is degenerate: its corners are collinear.")
+            # Each edge of the triangle: its ends, the corner opposite to it,
+            # and its unit direction.
+            edges = []
+            for i, j, k in ((0, first, second), (first, second, 0), (second, 0, first)):
+                direction = xyz[j] - xyz[i]
+                edges.append((i, j, k, direction / np.linalg.norm(direction)))
+
+            def lever2(edge, corner):
+                """The squared distance of ``corner`` from the line of ``edge``."""
+                offset = xyz[corner] - xyz[edge[0]]
+                return float(offset @ offset - (offset @ edge[3]) ** 2)
+
+            ids = []
+            for index, pid in enumerate(vertices):
+                if index in (0, first, second):
+                    continue
+                # The edge the corner is farthest from is the best hinge.
+                i, j, k, _ = max(edges, key=lambda edge: lever2(edge, index))
+                cid = self.add_dihedral_signed_increment_constraint(
+                    vertices[i], vertices[j], vertices[k], pid,
+                    target_increment=0.0, unit="rad", constraint_id=f"flat_{sid}_{pid}",
+                )
+                self.constraints[cid].data["flat_panel"] = sid
+                ids.append(cid)
+            result[sid] = ids
+        return {sid: result[sid] for sid in self.surfaces if sid in result}
+
     def _hinge_lines(self, kinds) -> Dict[str, tuple]:
         """Lines of ``kinds`` shared by exactly two panels.
 

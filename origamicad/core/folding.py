@@ -149,7 +149,8 @@ def fold_creases(
     mountain/valley labels are then not enforced. The label of a driven
     crease sets the side it folds to. A rigid line between two panels does
     not fold: it keeps the angle it has, flat in a flat pattern (see
-    :meth:`Cadder.add_rigid_line_constraints`). Panels are rigid and
+    :meth:`Cadder.add_rigid_line_constraints`). Panels are rigid and flat
+    (see :meth:`Cadder.add_panel_flatness_constraints`), and
     ``fixed_panel`` (by default the first panel) stays in place; nothing
     else is prescribed, so panel heights follow from the angles. The
     model's other constraints are kept and enforced as well.
@@ -204,6 +205,7 @@ def fold_creases(
                 x_scale = _panel_vector("x_scale", x_scale, *sizes)
 
         model.add_panel_rigidity_constraints_from_surfaces()
+        model.add_panel_flatness_constraints()
         creases = model.add_crease_constraints(line_ids)
         if not creases:
             raise ValueError("The model has no creases between two panels.")

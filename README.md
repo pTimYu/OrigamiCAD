@@ -319,11 +319,11 @@ retargets are copied, which takes about 0.3 % of the time of the fold itself.
 
 `fold_creases(model, dihedral)` folds any pattern, not only hexagons. A crease
 is a valley or mountain line shared by two panels, and its dihedral angle is
-the angle between those two panels, 180 degrees when flat. Panels are rigid,
-one panel (`fixed_panel`, by default the first) stays in place, and every
-driven crease holds its angle, folding to the side its label gives. A rigid
-line between two panels does not fold: it keeps the angle it has, flat in a
-flat pattern. Nothing else is prescribed: panel heights follow from the
+the angle between those two panels, 180 degrees when flat. Panels are rigid
+and flat, one panel (`fixed_panel`, by default the first) stays in place, and
+every driven crease holds its angle, folding to the side its label gives. A
+rigid line between two panels does not fold: it keeps the angle it has, flat
+in a flat pattern. Nothing else is prescribed: panel heights follow from the
 angles.
 
 ```python
@@ -352,9 +352,10 @@ which keeps its crease constraints; other folded models, such as one loaded
 from a 3D JSON file, raise `ValueError`. For the hexagon patterns
 `fold_creases(model, 135.0)` gives the same shape as `fold(model, 135.0)`,
 without the panel-height constraints. `model.add_crease_constraints()` adds
-the crease constraints alone, for use with `model.solve()`, and
-`model.add_rigid_line_constraints()` the constraints that keep rigid lines
-from folding.
+the crease constraints alone, for use with `model.solve()`;
+`model.add_rigid_line_constraints()` adds the constraints that keep rigid
+lines from folding, and `model.add_panel_flatness_constraints()` those that
+keep panels with four or more corners flat.
 
 ### Hybrid solver
 
@@ -764,7 +765,13 @@ angle residual raise `ValueError`.
 ### Constraint plans
 
 Panel rigidity uses combinations of vertices within each panel, deduplicated
-by unordered endpoint IDs. The plan preserves the first constraint ID and
+by unordered endpoint IDs. Bar lengths hold a panel with four or more corners
+only to second order out of its plane, so a corner can leave the plane by
+about the square root of the residual while every bar keeps its length.
+`fold_creases` therefore also holds each corner beyond the first three in
+the panel's plane (`add_panel_flatness_constraints`); the hexagon `fold` does
+not need this, because the triangles around every parallelogram keep it
+flat. The plan preserves the first constraint ID and
 insertion order. A temporary index of existing bar constraints handles repeated
 setup and conflicting reference lengths. Plans contain connectivity rather
 than coordinates or angle targets: folding reuses them, while edits to public
