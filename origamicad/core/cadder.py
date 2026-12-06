@@ -27,14 +27,16 @@ from .holes import (
     position_in_frame,
 )
 from .jacobian import JacobianBuilder
-from .topology import panel_rigidity_plan
+from .topology import hinge_lines, panel_rigidity_plan
 from .two_d_drawer import (
     PATTERN_FORMAT,
     Line2D,
     Point2D,
     Surface2D,
     TwoDDrawer,
+    _loaded_attrs,
     _loaded_coordinates,
+    _loaded_flat_points,
     _loaded_info,
     _loaded_line,
     _loaded_table,
@@ -151,11 +153,13 @@ class SolveReport:
     mobility: int
     x: np.ndarray
 
-# Top-level entries of the 3D JSON format that the core itself reads. Files
-# written before holes belonged to panels also have "hole_punches" and
-# "surface_holes", which the readers turn into panel holes.
+# Top-level entries of the 3D JSON format. Files written before holes
+# belonged to panels also have "hole_punches" and "surface_holes", which the
+# readers turn into panel holes, and files written before "attrs" had its own
+# entry keep the entries of attrs at the top level, where they are read from.
 MODEL_JSON_KEYS = frozenset({
-    "metadata", "points", "lines", "surfaces", "hole_punches", "surface_holes",
+    "metadata", "points", "lines", "surfaces", "flat_points", "attrs",
+    "hole_punches", "surface_holes",
 })
 
 
@@ -181,6 +185,9 @@ class Cadder(CadVisualizationMixin):
         # Panels by ID: {"vertices": [...]} and, for a punched panel,
         # "holes": [PanelHole, ...] in the panel's own frame.
         self.surfaces: dict = {}
+        # Where the points lie in the flat pattern, (x, y) by point ID: the
+        # state crease angles are measured from. Folding never changes them.
+        self.flat_points: dict[str, tuple[float, float]] = {}
         self.constraints: Dict[str, Constraint] = {}
         # Data of the pattern family that made this model, such as the
         # hexagon unit cells. It travels with the model through conversions,
@@ -208,9 +215,10 @@ class Cadder(CadVisualizationMixin):
         """
         Build a Cadder model from a TwoDDrawer object.
 
-        2D points are lifted into 3D by setting z = 0. The model owns copies
-        of the pattern's lines, surfaces, and ``attrs``; holes stay with
-        their panels.
+        2D points are lifted into 3D by setting z = 0, and their 2D
+        coordinates are kept as :attr:`flat_points`. The model owns copies of
+        the pattern's lines, surfaces, and ``attrs``; holes stay with their
+        panels.
         """
         model = cls(unit=getattr(drawer, "unit", "mm"))
         model._set_points(
@@ -226,6 +234,9 @@ class Cadder(CadVisualizationMixin):
             model.surfaces[sid] = {"vertices": list(surface.vertices)}
             if getattr(surface, "holes", None):
                 model.surfaces[sid]["holes"] = list(surface.holes)
+        model.flat_points = {
+            pid: (float(point.x), float(point.y)) for pid, point in drawer.points.items()
+        }
         model.attrs = copy.deepcopy(getattr(drawer, "attrs", {}))
 
         return model
@@ -242,6 +253,8 @@ class Cadder(CadVisualizationMixin):
         ValueError. The model owns copies of everything it reads. In files
         written before holes belonged to panels, the hole punches of panels
         become panel holes, and their outline points and lines are left out.
+        Files written before ``attrs`` had its own entry keep its entries at
+        the top level, where they are read from.
         """
         info = _loaded_info(metadata)
         if info.get("dimension") == 2 or info.get("format") == PATTERN_FORMAT:
@@ -256,6 +269,7 @@ class Cadder(CadVisualizationMixin):
             points,
             [_loaded_coordinates(pid, coords, 3) for pid, coords in points.items()],
         )
+        model.flat_points = _loaded_flat_points(metadata, model._point_index)
         model.lines = {}
         for line_id, line in _loaded_table(metadata, "lines").items():
             start, end, kind = _loaded_line(line_id, line, model._point_index)
@@ -283,11 +297,7 @@ class Cadder(CadVisualizationMixin):
             model._select_points(
                 pid for pid in model.point_ids if pid not in ring_points or pid in used
             )
-        # Every other top-level entry belongs to the pattern family.
-        model.attrs = {
-            key: copy.deepcopy(value) for key, value in metadata.items()
-            if key not in MODEL_JSON_KEYS
-        }
+        model.attrs = _loaded_attrs(metadata, MODEL_JSON_KEYS)
 
         return model
 
@@ -477,6 +487,9 @@ class Cadder(CadVisualizationMixin):
         point_ids = list(point_ids)
         rows = [self._point_index[pid] for pid in point_ids]
         self._set_points(point_ids, self.coordinates[rows])
+        self.flat_points = {
+            pid: self.flat_points[pid] for pid in point_ids if pid in self.flat_points
+        }
 
     def copy(self) -> "Cadder":
         """Return an independent copy, like ``ndarray.copy()``."""
@@ -868,10 +881,13 @@ class Cadder(CadVisualizationMixin):
         constraint, ``crease_<line ID>``, holds the angle between those two
         panels, measured from the flat state: the target increment is
         ``sign * (pi - dihedral)``, with ``sign`` +1 for a valley and -1 for a
-        mountain line, and starts at 0 (flat). The fold direction is read from
-        the flat x-y layout, so new constraints need a flat model; existing
-        constraints under these IDs are kept as they are. ``line_ids`` limits
-        the creases; naming a line that is not such a crease raises ValueError.
+        mountain line. A new constraint holds the angle the crease has now,
+        0 (flat) in a flat model. The fold direction is read from the flat
+        x-y layout: the model's own when it lies flat, otherwise its
+        :attr:`flat_points`, which a model made from a pattern keeps. A
+        folded model without them raises ValueError. Existing constraints
+        under these IDs are kept as they are. ``line_ids`` limits the
+        creases; naming a line that is not such a crease raises ValueError.
         """
         creases = self._hinge_lines(("valley", "mountain"))
         if line_ids is None:
@@ -882,12 +898,21 @@ class Cadder(CadVisualizationMixin):
             if unknown:
                 raise ValueError(f"These lines are not creases between two panels: {unknown}.")
         missing = [lid for lid in selected if f"crease_{lid}" not in self.constraints]
-        if missing and not self._is_flat():
-            raise ValueError(
-                "Crease angles are measured from the flat state, so new crease "
-                "constraints need the flat model. Fold the flat model, or a model "
-                f"returned by fold_creases, which keeps them. Missing: {missing[:5]}."
-            )
+        flat_now = not missing or self._is_flat()
+        if not flat_now:
+            unplaced = [
+                pid for lid in missing for pid in creases[lid][:2] + tuple(
+                    pid for sid in creases[lid][3] for pid in self._surface_vertices(sid)
+                )
+                if pid not in self.flat_points
+            ]
+            if unplaced:
+                raise ValueError(
+                    "Crease angles are measured from the flat state, so new crease "
+                    "constraints on a folded model need its flat coordinates "
+                    "(flat_points), which a model made from a pattern keeps. Fold "
+                    f"the flat model instead. Points without them: {unplaced[:5]}."
+                )
         result = {}
         for lid in selected:
             cid = f"crease_{lid}"
@@ -895,12 +920,16 @@ class Cadder(CadVisualizationMixin):
                 start, end, kind, (first, second) = creases[lid]
                 left = self._far_vertex(first, start, end)
                 right = self._far_vertex(second, start, end)
-                start, end = self._orient_flat_crease_triangle_right(start, end, left)
+                start, end = self._orient_flat_crease(start, end, left, flat_now)
                 self.add_dihedral_signed_increment_constraint(
                     start, end, left, right, target_increment=0.0, unit="rad",
                     constraint_id=cid, sign=+1 if kind == "valley" else -1,
-                    crease_kind=kind,
+                    crease_kind=kind, initial_angle=np.pi,
                 )
+                if not flat_now:
+                    self.constraints[cid].data["target_increment"] = self._wrap_to_pi(
+                        self.signed_dihedral_angle(start, end, left, right) - np.pi
+                    )
             result[lid] = cid
         return result
 
@@ -1003,19 +1032,7 @@ class Cadder(CadVisualizationMixin):
 
         Return {line ID: (start, end, kind, [its two panels])}.
         """
-        panels_of_edge: dict[frozenset, list[str]] = {}
-        for sid in self.surfaces:
-            vertices = self._surface_vertices(sid)
-            for index, pid in enumerate(vertices):
-                edge = frozenset((pid, vertices[(index + 1) % len(vertices)]))
-                panels_of_edge.setdefault(edge, []).append(sid)
-        hinges = {}
-        for lid in self.lines:
-            start, end, kind = self._line_info(lid)
-            panels = panels_of_edge.get(frozenset((start, end)), [])
-            if kind in kinds and len(panels) == 2:
-                hinges[lid] = start, end, kind, panels
-        return hinges
+        return hinge_lines(self, kinds)
 
     def _far_vertex(self, surface_id: str, start: str, end: str) -> str:
         """The vertex of a panel farthest from the line through one of its edges."""
@@ -1136,7 +1153,7 @@ class Cadder(CadVisualizationMixin):
             compute_rank:
                 If True, also compute the dense Jacobian rank and the
                 mobility. Otherwise both report fields are -1. This is slow
-                for large models; hexagon ``analyze_kinematics`` offers the
+                for large models; :func:`analyze_kinematics` offers the
                 same diagnostic separately.
             x_scale:
                 Variable scales. The default "jac" adapts scales to inverse
@@ -1349,28 +1366,31 @@ class Cadder(CadVisualizationMixin):
 
         return v / norm
 
-    def _orient_flat_crease_triangle_right(
+    def _orient_flat_crease(
         self,
         edge_start: str,
         edge_end: str,
-        triangle_point: str,
+        left_point: str,
+        flat_now: bool,
         eps: float = 1e-12,
     ) -> Tuple[str, str]:
-        """Orient a flat crease with the triangle on its right-hand side."""
-        a = self.point_array(edge_start)
-        b = self.point_array(edge_end)
-        c = self.point_array(triangle_point)
-        edge = b[:2] - a[:2]
-        toward_triangle = c[:2] - a[:2]
-        signed_area = float(
-            edge[0] * toward_triangle[1]
-            - edge[1] * toward_triangle[0]
-        )
+        """Orient a crease so that ``left_point`` lies to its right when flat.
+
+        The flat layout is the model's own x-y coordinates when ``flat_now``,
+        otherwise its :attr:`flat_points`.
+        """
+        if flat_now:
+            a, b, c = (self.point_array(pid)[:2] for pid in (edge_start, edge_end, left_point))
+        else:
+            a, b, c = (np.asarray(self.flat_points[pid]) for pid in (edge_start, edge_end, left_point))
+        edge = b - a
+        toward_point = c - a
+        signed_area = float(edge[0] * toward_point[1] - edge[1] * toward_point[0])
 
         if abs(signed_area) < eps:
             raise ValueError(
-                f"Cannot orient crease {edge_start}-{edge_end}: the triangle "
-                "point is collinear in the flat XY pattern."
+                f"Cannot orient crease {edge_start}-{edge_end}: its panel's "
+                "point is collinear with it in the flat XY pattern."
             )
 
         if signed_area > 0.0:
@@ -1432,17 +1452,3 @@ class Cadder(CadVisualizationMixin):
                 return p1, p2, p3
 
         raise ValueError(f"Surface '{surface_id}' is degenerate or collinear.")
-
-    @staticmethod
-    def _first_non_edge_vertex(vertices: List[str], p1: str, p2: str) -> str:
-        """
-        Return one vertex in the surface that is not on the edge p1-p2.
-        """
-        for pid in vertices:
-            if pid not in {p1, p2}:
-                return pid
-
-        raise ValueError(
-            f"Surface {vertices} does not contain a non-edge vertex "
-            f"relative to edge {p1}-{p2}."
-        )

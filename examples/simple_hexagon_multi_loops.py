@@ -28,12 +28,10 @@ def main() -> None:
         cavity_loops=CAVITY_LOOPS,
         enable_hole_punch_outer=HOLE_PUNCH_DIAMETER,
     )
-    units = pattern.attrs["hex_units"]
-
-    expected_units = 1 + 3 * N_LOOPS * (N_LOOPS - 1)
+    unit_cells = 1 + 3 * N_LOOPS * (N_LOOPS - 1)
     if CAVITY_LOOPS:
-        expected_units -= 1 + 3 * CAVITY_LOOPS * (CAVITY_LOOPS - 1)
-    print(f"Generated {len(units)} unit cells (expected {expected_units}).")
+        unit_cells -= 1 + 3 * CAVITY_LOOPS * (CAVITY_LOOPS - 1)
+    print(f"Generated {unit_cells} unit cells with {pattern.num_surfaces} panels.")
     pattern.print_summary()
     cavity_suffix = f"_cavity{CAVITY_LOOPS}" if CAVITY_LOOPS else ""
     pattern.save_dxf(

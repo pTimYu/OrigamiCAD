@@ -9,8 +9,8 @@ You can also run this file directly from an IDE.
 
 from pathlib import Path
 
-from origamicad import Cadder
-from origamicad.patterns.hexagon import analyze_kinematics, fold, hex_rectangle
+from origamicad import Cadder, analyze_kinematics
+from origamicad.patterns.hexagon import fold, hex_rectangle
 
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"

@@ -10,7 +10,7 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from ..._validation import finite, integer
-from .metadata import CreaseKind, _hex_units, checked_hex_plan
+from .structure import CreaseKind, hexagon_structure
 
 if TYPE_CHECKING:
     from ...core.cadder import Cadder
@@ -59,15 +59,10 @@ class LayerStackResult:
 def _contact_triangles(model: Cadder) -> dict[CreaseKind, set[str]]:
     """Return the valley and the mountain triangles of a hexagon layer.
 
-    The metadata is validated first, so a bad label raises here rather than
-    as a height mismatch later.
+    The structure is read from the layer's lines and panels, so a line of
+    the wrong kind raises here rather than as a height mismatch later.
     """
-    if not _hex_units(model):
-        raise ValueError(
-            "No hex-unit metadata found. Build the model with a hexagon "
-            "layout function before stacking it."
-        )
-    labels = checked_hex_plan(model).triangle_kinds
+    labels = hexagon_structure(model).triangle_kinds
     triangles = {
         kind: {sid for sid, label in labels.items() if label == kind}
         for kind in ("valley", "mountain")
@@ -491,6 +486,9 @@ def stack_mixed_layers(
             for point_id in model.points
         }
 
+        for point_id, flat in model.flat_points.items():
+            # Reflecting a layer in height leaves its flat pattern as it is.
+            assembly.flat_points[point_ids[point_id]] = flat
         for point_id, point in model.points.items():
             relative_z = point.z - valley_levels[layer_index]
             if reverse:

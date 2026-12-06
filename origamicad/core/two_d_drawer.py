@@ -34,11 +34,12 @@ if TYPE_CHECKING:
 
 LineKind = Literal["valley", "mountain", "side", "rigid", "construction"]
 
-# Top-level entries of the 2D JSON format that the core itself reads. Files
-# written before holes belonged to panels also have "hole_punches" and
-# "surface_holes", which the readers turn into panel holes.
+# Top-level entries of the 2D JSON format. Files written before holes
+# belonged to panels also have "hole_punches" and "surface_holes", which the
+# readers turn into panel holes, and files written before "attrs" had its own
+# entry keep the entries of attrs at the top level, where they are read from.
 PATTERN_JSON_KEYS = frozenset({
-    "metadata", "points", "lines", "surfaces", "hole_punches", "surface_holes",
+    "metadata", "points", "lines", "surfaces", "attrs", "hole_punches", "surface_holes",
 })
 
 # The "format" entries of the 2D and 3D JSON files' metadata.
@@ -200,6 +201,38 @@ def _loaded_hole_records(records) -> list[dict]:
     return copy.deepcopy(records)
 
 
+def _loaded_attrs(metadata: Mapping, known_keys) -> dict:
+    """The ``attrs`` of loaded data, as new data.
+
+    Files written before ``attrs`` had its own entry keep its entries at the
+    top level: every entry that is not one of ``known_keys``.
+    """
+    stored = metadata.get("attrs", {})
+    if not isinstance(stored, Mapping):
+        raise ValueError("The 'attrs' entry must be a JSON object.")
+    attrs = {
+        key: copy.deepcopy(value) for key, value in metadata.items() if key not in known_keys
+    }
+    attrs.update(copy.deepcopy(dict(stored)))
+    return attrs
+
+
+def _loaded_flat_points(metadata: Mapping, points) -> dict:
+    """The flat (x, y) coordinates of a 3D file's points, by point ID."""
+    flat = {}
+    for point_id, coords in _loaded_table(metadata, "flat_points").items():
+        if point_id not in points:
+            raise ValueError(f"Flat coordinates are given for the missing point {point_id!r}.")
+        if isinstance(coords, (str, bytes)) or not hasattr(coords, "__len__") or len(coords) != 2:
+            raise ValueError(
+                f"The flat coordinates of point '{point_id}' must be a list of 2 numbers."
+            )
+        flat[point_id] = tuple(
+            finite(f"Flat coordinate of point '{point_id}'", value) for value in coords
+        )
+    return flat
+
+
 def _check_loadable(data: Mapping) -> None:
     """Raise ValueError for data that the readers would refuse.
 
@@ -212,6 +245,7 @@ def _check_loadable(data: Mapping) -> None:
     for surface_id, surface in surfaces.items():
         vertices = _loaded_vertices(surface_id, surface, points)
         read_holes(surface_id, surface, [points[pid] for pid in vertices], dimension)
+    _loaded_flat_points(data, points)
 
 
 _AUTO_ID = re.compile(r"(\d+)")
@@ -603,11 +637,7 @@ class TwoDDrawer:
         for point_id in ring_points - used:
             del drawer.points[point_id]
 
-        # Every other top-level entry belongs to the pattern family.
-        drawer.attrs = {
-            key: copy.deepcopy(value) for key, value in metadata.items()
-            if key not in PATTERN_JSON_KEYS
-        }
+        drawer.attrs = _loaded_attrs(metadata, PATTERN_JSON_KEYS)
         drawer._sync_id_counters()
 
         return drawer
@@ -1403,14 +1433,8 @@ class TwoDDrawer:
             if holes:
                 record["holes"] = holes
 
-        if attrs:
-            reserved = PATTERN_JSON_KEYS & self.attrs.keys()
-            if reserved:
-                raise ValueError(f"attrs cannot use the reserved keys {sorted(reserved)}.")
-            for key, value in self.attrs.items():
-                if not isinstance(key, str):
-                    raise TypeError(f"attrs has the key {key!r}; JSON keys must be strings.")
-                data[key] = json_ready(value, f"attrs[{key!r}]")
+        if attrs and self.attrs:
+            data["attrs"] = json_ready(self.attrs, "attrs")
 
         return data
 
@@ -1419,13 +1443,13 @@ class TwoDDrawer:
         Convert the pattern into a JSON-friendly dictionary.
 
         The dictionary is new data: changing it leaves the pattern as it is.
-        Each ``attrs`` entry becomes a top-level entry. Tuples and NumPy
-        arrays in them become lists and NumPy scalars numbers, as in a JSON
-        file; other values that JSON cannot hold, and dictionary keys that
-        are not strings, raise TypeError. Reserved keys, coordinates that are
-        not finite, and anything :meth:`from_metadata` would refuse, such as
-        a line to a missing point after a direct edit, raise ValueError, so
-        the data can always be read back.
+        ``attrs``, when there are any, is its ``"attrs"`` entry. Tuples and
+        NumPy arrays in it become lists and NumPy scalars numbers, as in a
+        JSON file; other values that JSON cannot hold, and dictionary keys
+        that are not strings, raise TypeError. Coordinates that are not
+        finite, and anything :meth:`from_metadata` would refuse, such as a
+        line to a missing point after a direct edit, raise ValueError, so the
+        data can always be read back.
         """
         data = self._data(attrs=True)
         for pid, (x, y) in data["points"].items():

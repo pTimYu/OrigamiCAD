@@ -17,6 +17,7 @@ import numpy as np
 from ._evaluation import CompiledConstraints
 from ._tangent import predict_dihedral_tangent
 from .cadder import Constraint
+from .topology import connected_panels
 
 if TYPE_CHECKING:
     from .cadder import Cadder, SolveReport
@@ -31,6 +32,16 @@ class HybridInfo:
     refinement_nfev: int
     linear_iterations: int
     fallback_reason: Optional[str]
+
+
+@dataclass(frozen=True)
+class KinematicsAnalysis:
+    """Jacobian rank and local mobility at one configuration."""
+
+    rank: int
+    mobility: int
+    num_variables: int
+    num_residuals: int
 
 
 @dataclass(frozen=True)
@@ -88,28 +99,50 @@ def _current_dihedrals(model: Cadder, constraint_ids, coordinates) -> np.ndarray
 
 
 def _set_frame(model: Cadder, panel: str) -> None:
-    """Hold one panel in place; a different panel replaces an earlier frame.
+    """Hold one panel of every connected piece in place.
 
-    The frame's constraints name their panel in their data, so that no
-    constraint of the caller's is taken for one of them.
+    ``panel`` holds its own piece; every other piece, a set of panels that
+    shares no point with the rest, holds its first panel. A different choice
+    replaces an earlier frame. The frame's constraints name their panel in
+    their data, so that no constraint of the caller's is taken for one of
+    them.
     """
+    chosen = [panel if panel in piece else piece[0] for piece in connected_panels(model)]
     previous = [
         cid for cid, constraint in model.constraints.items()
         if constraint.kind == "fixed_coordinate" and "frame" in constraint.data
     ]
-    if any(model.constraints[cid].data["frame"] == panel for cid in previous):
+    if {model.constraints[cid].data["frame"] for cid in previous} == set(chosen):
         return
     for cid in previous:
         del model.constraints[cid]
+    for frame_panel in chosen:
+        for pid, axis in _frame_coordinates(model, frame_panel):
+            cid = model.add_fixed_coordinate_constraint(
+                pid, axis, constraint_id=f"frame_{frame_panel}_{pid}_{axis}",
+            )
+            model.constraints[cid].data["frame"] = frame_panel
+
+
+def _frame_coordinates(model: Cadder, panel: str) -> list[tuple[str, str]]:
+    """Six coordinates of three corners that hold a panel, however it lies.
+
+    The first corner keeps x, y, and z. The second keeps the two coordinates
+    across the edge to it, so the panel cannot turn about the first corner,
+    and the third keeps the coordinate it would move along if the panel
+    turned about that edge. A level panel keeps (p0 x, y, z), (p1 across
+    the edge, z), and (p2 z).
+    """
     p0, p1, p2 = model._non_collinear_triplet_from_surface(panel)
-    dx, dy = np.abs(model.point_array(p1)[:2] - model.point_array(p0)[:2])
-    # Fixing p1's coordinate across the edge p0-p1 removes the spin about z.
-    across = "y" if dx >= dy else "x"
-    for pid, axis in ((p0, "x"), (p0, "y"), (p0, "z"), (p1, across), (p1, "z"), (p2, "z")):
-        cid = model.add_fixed_coordinate_constraint(
-            pid, axis, constraint_id=f"frame_{panel}_{pid}_{axis}",
-        )
-        model.constraints[cid].data["frame"] = panel
+    a, b, c = (model.point_array(pid) for pid in (p0, p1, p2))
+    edge = b - a
+    along = int(np.argmax(np.abs(edge)))
+    turn = int(np.argmax(np.abs(np.cross(edge, c - a))))
+    return [
+        (p0, "x"), (p0, "y"), (p0, "z"),
+        *((p1, axis) for index, axis in enumerate("xyz") if index != along),
+        (p2, "xyz"[turn]),
+    ]
 
 
 def fold_creases(
@@ -137,17 +170,20 @@ def fold_creases(
     not fold: it keeps the angle it has, flat in a flat pattern (see
     :meth:`Cadder.add_rigid_line_constraints`). Panels are rigid and flat
     (see :meth:`Cadder.add_panel_flatness_constraints`), and
-    ``fixed_panel`` (by default the first panel) stays in place; nothing
+    ``fixed_panel`` (by default the first panel) stays in place, as does the
+    first panel of every other piece that shares no point with it; nothing
     else is prescribed, so panel heights follow from the angles. The
     model's other constraints are kept and enforced as well.
 
     ``model`` is not changed. ``result.model`` is a new, folded model that
     shares unchanged topology with ``model``; ``result.creases`` maps each
-    driven line to its constraint ID. Start from the flat model. A model that
-    ``fold_creases`` returned can be folded again: it keeps its crease
-    constraints, and the fold continues from its current angles. Other folded
-    models raise ValueError, because their angles cannot be measured from
-    the flat state.
+    driven line to its constraint ID. A folded model folds on from its
+    current angles: one that ``fold_creases`` or ``fold`` returned keeps its
+    crease constraints, and any other measures its creases from its
+    :attr:`Cadder.flat_points`, which models made from a pattern and the
+    3D JSON files they are saved to keep. A folded model without them
+    raises ValueError, because its angles cannot be measured from the flat
+    state.
 
     With ``steps`` > 0, each driven crease's angle moves linearly from its
     current value to its target in that many first-order steps, and a
@@ -258,4 +294,32 @@ def fold_creases(
 
     return CreaseFoldResult(
         model=model, report=report, creases=creases, hybrid=HybridInfo(**hybrid),
+    )
+
+
+def analyze_kinematics(model: Cadder, tol: float = 1e-8) -> KinematicsAnalysis:
+    """Calculate rank and local mobility at the model's current configuration.
+
+    Pass a folded model, such as ``fold_creases(...).model``, so that the
+    constraints exist. This explicit diagnostic builds the analytical
+    Jacobian and computes its dense numerical rank, which can require
+    substantial time and memory for large models. ``tol`` is the absolute
+    singular-value cutoff for rank.
+
+    Return ``rank``, ``mobility``, ``num_variables``, and ``num_residuals``.
+    Mobility is the number of variables minus rank; unconstrained points
+    count toward it, holes add nothing. The model and any previous
+    SolveReport are left unchanged; no optimization is run.
+    """
+    jacobian = model.jacobian()
+    num_residuals, num_variables = jacobian.shape
+    rank = (
+        int(np.linalg.matrix_rank(jacobian.toarray(), tol=tol))
+        if num_residuals and num_variables else 0
+    )
+    return KinematicsAnalysis(
+        rank=rank,
+        mobility=num_variables - rank,
+        num_variables=num_variables,
+        num_residuals=num_residuals,
     )

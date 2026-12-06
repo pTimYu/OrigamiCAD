@@ -1,26 +1,23 @@
 from __future__ import annotations
 
 import math
+import re
 from collections import Counter
 from contextlib import contextmanager
+from typing import NamedTuple
 
 import numpy as np
 
 from ..._validation import finite, integer
 from ...core.two_d_drawer import TwoDDrawer
-from .metadata import (
-    Coordinate,
-    CreaseKind,
-    HexUnit,
-    LocalCrease,
-    PointID,
-    SurfaceID,
-    TriangleKind,
-    indexed_creases,
-    iter_local_creases,
-    normalize_hex_creases,
-    register_crease,
-)
+from .structure import Coordinate, CreaseKind, PointID, SurfaceID, hexagon_structure
+
+
+class _Cell(NamedTuple):
+    """The panels of one unit cell, each list in order around its void."""
+
+    triangles: list[SurfaceID]
+    parallelograms: list[SurfaceID]
 
 
 @contextmanager
@@ -30,7 +27,7 @@ def _building(pattern: TwoDDrawer):
     The operation is all or nothing: if it raises, the pattern is left as it
     was before.
     """
-    with pattern._all_or_nothing(), indexed_creases(pattern):
+    with pattern._all_or_nothing():
         # Subclasses may override builders to mutate existing topology.
         if type(pattern) is not TwoDDrawer:
             yield
@@ -86,11 +83,8 @@ def _draw_unit_cell(
     l: float,
     count: int,
     reverse: bool,
-) -> HexUnit:
-    """Draw one unit cell numbered ``count``; the caller holds the indexes.
-
-    Return its metadata without adding it to ``pattern.attrs["hex_units"]``.
-    """
+) -> _Cell:
+    """Draw one unit cell numbered ``count``; the caller holds the indexes."""
     mid_coords, side_coords = _unit_coordinates(start_point, l)
     even_kind, odd_kind = ("valley", "mountain") if reverse else ("mountain", "valley")
     crease_kinds: list[CreaseKind] = [
@@ -120,7 +114,9 @@ def _draw_unit_cell(
 
     # Six triangular panels around the void's vertices and six parallelogram
     # panels along its edges. The void itself has no surface. Boundary lines
-    # were assigned explicitly above, so none are generated here.
+    # were assigned explicitly above, so none are generated here. Triangle i
+    # has two creases, mid_i--side_2i to the previous parallelogram and
+    # mid_i--side_(2i+1) to parallelogram i, both of crease_kinds[i].
     triangle_ids: list[SurfaceID] = []
     parallelogram_ids: list[SurfaceID] = []
     for i in range(6):
@@ -133,44 +129,22 @@ def _draw_unit_cell(
             side_ids[(2 * i + 2) % 12], side_ids[2 * i + 1],
             surface_id=f"quad_{count}_{i}",
         ))
+    return _Cell(triangle_ids, parallelogram_ids)
 
-    # Local topology for the kinematic solver. Triangle i has two creases:
-    # mid_i--side_2i borders the previous quad and mid_i--side_(2i+1) borders
-    # quad i. Recording this avoids ambiguous global adjacency when several
-    # unit chains overlap.
-    triangle_kinds: list[TriangleKind] = [
-        {
-            "surface": triangle_ids[i],
-            "kind": crease_kinds[i],
-            "local_index": i,
-            "unit": count,
-        }
-        for i in range(6)
-    ]
-    local_creases: list[LocalCrease] = [
-        {
-            "unit": count,
-            "local_index": i,
-            "edge": [mid_ids[i], side_ids[2 * i + offset]],
-            "triangle": triangle_ids[i],
-            "quad": parallelogram_ids[(i - 1 + offset) % 6],
-            "kind": crease_kinds[i],
-            "side": side,
-        }
-        for i in range(6)
-        for offset, side in ((0, "previous_quad"), (1, "current_quad"))
-    ]
 
-    return {
-        "count": count,
-        "mid": mid_ids,
-        "side": side_ids,
-        "triangles": triangle_ids,
-        "parallelograms": parallelogram_ids,
-        "surfaces": triangle_ids + parallelogram_ids,
-        "triangle_kinds": triangle_kinds,
-        "local_creases": [register_crease(pattern, crease) for crease in local_creases],
-    }
+# The IDs a cell numbered n draws: points p<i>_<n>_mid and p<i>_<n>_side, and
+# panels tri_<n>_<i> and quad_<n>_<i>.
+_CELL_ID = re.compile(r"(?:tri|quad)_(\d+)_\d+|p\d+_(\d+)_(?:mid|side)")
+
+
+def _next_cell_number(pattern: TwoDDrawer) -> int:
+    """One more than the largest cell number in the pattern's IDs, or 0."""
+    numbers = [-1]
+    for key in (*pattern.surfaces, *pattern.points):
+        match = _CELL_ID.fullmatch(key) if isinstance(key, str) else None
+        if match:
+            numbers.append(int(match.group(1) or match.group(2)))
+    return max(numbers) + 1
 
 
 def hex_lattice_point(
@@ -199,7 +173,7 @@ def add_hex_unit_cell(
     start_point: Coordinate = (0.0, 0.0),
     l: float = 15.0,
     reverse: bool = False,
-) -> HexUnit:
+) -> list[SurfaceID]:
     """Add one hexagon unit cell to a pattern you are building.
 
     A unit cell is the hexagonal void with side ``l`` whose top-left vertex
@@ -208,9 +182,11 @@ def add_hex_unit_cell(
     Use :func:`hex_lattice_point` for start points that tile the lattice.
     ``reverse=True`` exchanges the mountain and valley creases.
 
-    The cell is numbered after the existing ones and recorded, with its
-    creases, in ``pattern.attrs``, so a pattern built from these cells can
-    be folded with :func:`fold`. Return the cell's metadata.
+    The cell is numbered after the cells whose point and panel IDs the
+    pattern has. A pattern built from these cells can be folded with
+    :func:`fold`, which reads everything it needs from the lines and
+    panels. Return the IDs of the cell's panels: its six triangles, then its
+    six parallelograms, each in order around the void.
 
     The cell is added whole or not at all: if it cannot be added, for
     example because one of its creases conflicts with a crease of the
@@ -219,11 +195,8 @@ def add_hex_unit_cell(
     l = finite("l", l, positive=True)
     start_point = _coordinate("start_point", start_point)
     with _building(pattern):
-        units = pattern.attrs.setdefault("hex_units", [])
-        count = 1 + max((int(unit["count"]) for unit in units), default=-1)
-        unit = _draw_unit_cell(pattern, start_point, l, count, reverse)
-        units.append(unit)
-    return unit
+        cell = _draw_unit_cell(pattern, start_point, l, _next_cell_number(pattern), reverse)
+    return [*cell.triangles, *cell.parallelograms]
 
 
 def _quad_coordinate_signatures(
@@ -262,7 +235,7 @@ def _validate_hole_punch_diameter(
 
 def _add_packaging_hole_punches(
     pattern: TwoDDrawer,
-    units_by_cell: dict[tuple[int, int], HexUnit],
+    units_by_cell: dict[tuple[int, int], _Cell],
     cell_start_points: dict[tuple[int, int], Coordinate],
     draw_cell: np.ndarray,
     l: float,
@@ -287,7 +260,7 @@ def _add_packaging_hole_punches(
             quad_locations.setdefault(signature, []).append(cell)
 
     for cell, unit in units_by_cell.items():
-        for quad_index, surface_id in enumerate(unit["parallelograms"]):
+        for quad_index, surface_id in enumerate(unit.parallelograms):
             signature = cell_signatures[cell][quad_index]
             peer_cells = [
                 peer_cell
@@ -370,17 +343,15 @@ def hex_rectangle(
     in unit-chain cells. ``alpha`` and ``beta`` must be positive because they
     provide the wall thickness. The four ``enable_*_open`` flags independently
     remove the corresponding cavity-side wall. Set ``enable_hole_punch_outer``
-    or ``enable_hole_punch_cavity`` to a positive diameter to add circular cut
-    lines to the outer or cavity-side parallelograms, respectively. Cavity-side
-    hole punches are added only when at least one cavity-side wall is opened.
+    or ``enable_hole_punch_cavity`` to a positive diameter to punch circular
+    holes through the outer or cavity-side parallelograms, respectively.
+    Cavity-side holes are punched only when at least one cavity-side wall is
+    opened.
     Set ``rotate_cavity_to_horizon=True`` to rotate the complete structure
     clockwise by 10.8934 degrees about the cavity center. Set
     ``fill_cavity=True`` to populate the cavity region instead of leaving it
     empty. Set ``reverse=True`` to exchange every mountain and valley crease
-    label, including the local kinematic metadata.
-
-    The unit cells are recorded in ``pattern.attrs["hex_units"]``. ``unit``
-    is the length unit of ``l``.
+    label. ``unit`` is the length unit of ``l``.
     """
 
     l = finite("l", l, positive=True)
@@ -437,8 +408,7 @@ def hex_rectangle(
                 cavity_col_start:cavity_col_end,
             ] = False
 
-        units: list[HexUnit] = []
-        units_by_cell: dict[tuple[int, int], HexUnit] = {}
+        units_by_cell: dict[tuple[int, int], _Cell] = {}
         cell_start_points: dict[tuple[int, int], Coordinate] = {}
         for row in range(num_rows):
             unit_x = float(x0) + 0.5 * l * row
@@ -447,11 +417,9 @@ def hex_rectangle(
             for col in range(num_cols):
                 cell_start_points[(row, col)] = (unit_x, unit_y)
                 if draw_cell[row, col]:
-                    hex_unit = add_hex_unit_cell(
-                        pattern, start_point=(unit_x, unit_y), l=l, reverse=reverse,
+                    units_by_cell[(row, col)] = _draw_unit_cell(
+                        pattern, (unit_x, unit_y), l, len(units_by_cell), reverse,
                     )
-                    units.append(hex_unit)
-                    units_by_cell[(row, col)] = hex_unit
 
                 if col % 2 == 0:
                     unit_x += 2.5 * l
@@ -492,9 +460,6 @@ def hex_rectangle(
             else:
                 cavity_center = (float(x0), float(y0))
             _rotate_packaging_to_horizon(pattern, cavity_center)
-
-        pattern.attrs["hex_units"] = units
-        normalize_hex_creases(pattern)
     return pattern
 
 
@@ -577,17 +542,13 @@ def hex_loops(
     respectively. The outer size and placement stay unchanged. Exposed crease
     edges become cut boundaries, and unused lines and points are removed.
 
-    Set ``enable_hole_punch_outer`` to a positive diameter to add a centered
-    circular cut to each outer-boundary parallelogram. Zero disables holes.
+    Set ``enable_hole_punch_outer`` to a positive diameter to punch a centered
+    circular hole through each outer-boundary parallelogram. Zero disables holes.
     Interior and cavity-only panels are never punched. The diameter uses the
     pattern's length units and must be smaller than ``sqrt(3) * l / 2``.
 
     Set ``reverse=True`` to exchange all mountain and valley crease labels.
-    The line geometry and the local kinematic metadata are reversed together.
-
-    The unit cells are recorded in ``pattern.attrs["hex_units"]`` and keep
-    their original counts; cells bordering a cavity list only their
-    surviving panels and creases. ``unit`` is the length unit of ``l``.
+    ``unit`` is the length unit of ``l``.
     """
 
     n = integer("n", n, minimum=1)
@@ -606,9 +567,7 @@ def hex_loops(
         h: float = float(l * np.sqrt(3) / 2)
 
         # First loop: central hex_unit chain
-        units: list[HexUnit] = [
-            add_hex_unit_cell(pattern, start_point=(x0, y0), l=l, reverse=reverse)
-        ]
+        units: list[_Cell] = [_draw_unit_cell(pattern, (x0, y0), l, 0, reverse)]
 
         # These are the six loop-2 corner offsets.  Consecutive offsets are also
         # the six directions of the lattice, so scaling and subdividing their
@@ -637,23 +596,19 @@ def hex_loops(
                 # Exclude the end corner: it is the next side's start corner.
                 for step_index in range(edge_segments):
                     offset = side_start + step_index * side_step
-                    units.append(
-                        add_hex_unit_cell(
-                            pattern,
-                            start_point=(
-                                float(x0 + offset[0]),
-                                float(y0 + offset[1]),
-                            ),
-                            l=l,
-                            reverse=reverse,
-                        )
-                    )
+                    units.append(_draw_unit_cell(
+                        pattern,
+                        (float(x0 + offset[0]), float(y0 + offset[1])),
+                        l,
+                        len(units),
+                        reverse,
+                    ))
 
         if outer_hole_diameter:
             # Classify the full lattice before cutting the cavity: interior quads
             # are shared by two units, while outer quads belong to just one.
             quad_uses = Counter(
-                surface_id for hex_unit in units for surface_id in hex_unit["parallelograms"]
+                surface_id for hex_unit in units for surface_id in hex_unit.parallelograms
             )
             outer_quad_ids = [sid for sid, uses in quad_uses.items() if uses == 1]
 
@@ -662,32 +617,15 @@ def hex_loops(
             cavity_surfaces = {
                 surface_id
                 for hex_unit in units[:num_cavity_units]
-                for surface_id in hex_unit["surfaces"]
+                for surface_id in (*hex_unit.triangles, *hex_unit.parallelograms)
             }
             # A quad attached to a removed triangle would leave a strip projecting
             # into the cavity. Remove those strips to expose the next loop's wall.
             cavity_surfaces.update(
-                crease["quad"]
-                for hex_unit in units
-                for crease in iter_local_creases(pattern, hex_unit)
-                if crease["triangle"] in cavity_surfaces
+                quad for triangle, quad in hexagon_structure(pattern).creases.values()
+                if triangle in cavity_surfaces
             )
             _remove_loop_panels(pattern, cavity_surfaces)
-            units = units[num_cavity_units:]
-            for hex_unit in units:
-                for key in ("mid", "side"):
-                    hex_unit[key] = [pid for pid in hex_unit[key] if pid in pattern.points]
-                for key in ("triangles", "parallelograms", "surfaces"):
-                    hex_unit[key] = [sid for sid in hex_unit[key] if sid in pattern.surfaces]
-                hex_unit["triangle_kinds"] = [
-                    triangle for triangle in hex_unit["triangle_kinds"]
-                    if triangle["surface"] in pattern.surfaces
-                ]
-                hex_unit["local_creases"] = [
-                    crease for crease in hex_unit["local_creases"]
-                    if pattern.attrs["hex_creases"][crease["crease"]]["triangle"] in pattern.surfaces
-                    and pattern.attrs["hex_creases"][crease["crease"]]["quad"] in pattern.surfaces
-                ]
 
         if outer_hole_diameter:
             for surface_id in outer_quad_ids:
@@ -702,9 +640,6 @@ def hex_loops(
                     diameter=outer_hole_diameter,
                     surface_id=surface_id,
                 )
-
-        pattern.attrs["hex_units"] = units
-        normalize_hex_creases(pattern)
     return pattern
 
 

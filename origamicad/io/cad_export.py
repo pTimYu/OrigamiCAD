@@ -36,13 +36,13 @@ _STEP_LENGTH_TOLERANCE = 1e-7
 def model_to_dict(model) -> dict:
     """Return the current 3D configuration as JSON-compatible metadata.
 
-    The dictionary is new data. ``attrs`` entries become top-level entries
-    by the JSON rules of :meth:`TwoDDrawer.to_dict`: values JSON cannot
-    hold raise TypeError, and reserved keys, coordinates that are not
-    finite, and anything :meth:`Cadder.from_3d_metadata` would refuse raise
-    ValueError, so the data can always be read back.
+    The dictionary is new data. ``flat_points`` holds the points' places
+    in the flat pattern, and ``attrs``, when there are any, follows the JSON
+    rules of :meth:`TwoDDrawer.to_dict`: values JSON cannot hold raise
+    TypeError, and coordinates that are not finite, and anything
+    :meth:`Cadder.from_3d_metadata` would refuse raise ValueError, so the
+    data can always be read back.
     """
-    from ..core.cadder import MODEL_JSON_KEYS
     from ..core.two_d_drawer import MODEL_FORMAT, _check_loadable
 
     coordinates = model.coordinates
@@ -83,13 +83,14 @@ def model_to_dict(model) -> dict:
         if holes:
             data["surfaces"][surface_id]["holes"] = holes
 
-    reserved = MODEL_JSON_KEYS & model.attrs.keys()
-    if reserved:
-        raise ValueError(f"attrs cannot use the reserved keys {sorted(reserved)}.")
-    for key, value in model.attrs.items():
-        if not isinstance(key, str):
-            raise TypeError(f"attrs has the key {key!r}; JSON keys must be strings.")
-        data[key] = json_ready(value, f"attrs[{key!r}]")
+    flat = {
+        pid: [float(x), float(y)] for pid, (x, y) in model.flat_points.items()
+        if pid in model.points
+    }
+    if flat:
+        data["flat_points"] = flat
+    if model.attrs:
+        data["attrs"] = json_ready(model.attrs, "attrs")
 
     _check_loadable(data)
     return data
