@@ -314,12 +314,9 @@ def _add_packaging_hole_punches(
             surface = pattern.surfaces[surface_id]
             center_x = sum(pattern.points[pid].x for pid in surface.vertices) / 4
             center_y = sum(pattern.points[pid].y for pid in surface.vertices) / 4
-            row, col = cell
-            boundary_name = "cavity" if cavity_boundary else "outer"
             pattern.add_hole_punch(
                 center=(center_x, center_y),
                 diameter=diameter,
-                hole_id=f"hole_{boundary_name}_{row}_{col}_{quad_index}",
                 surface_id=surface_id,
             )
 
@@ -336,6 +333,7 @@ def _rotate_packaging_to_horizon(
 
     # The append-only layout indexes describe the coordinates before rotation.
     # Later lookups in an enclosing layout context must see the moved points.
+    # Holes are placed in their panels' frames, so they turn with them.
     pattern._point_index = None
     pattern._line_grid = None
     for point in pattern.points.values():
@@ -343,15 +341,6 @@ def _rotate_packaging_to_horizon(
         relative_y = point.y - center_y
         point.x = center_x + cosine * relative_x - sine * relative_y
         point.y = center_y + sine * relative_x + cosine * relative_y
-
-    for hole in pattern.hole_punches:
-        hole_x, hole_y = hole["center"]
-        relative_x = hole_x - center_x
-        relative_y = hole_y - center_y
-        hole["center"] = [
-            center_x + cosine * relative_x - sine * relative_y,
-            center_y + sine * relative_x + cosine * relative_y,
-        ]
 
 
 def hex_rectangle(
@@ -711,7 +700,6 @@ def hex_loops(
                         sum(pattern.points[pid].y for pid in vertices) / 4,
                     ),
                     diameter=outer_hole_diameter,
-                    hole_id=f"hole_outer_{surface_id}",
                     surface_id=surface_id,
                 )
 

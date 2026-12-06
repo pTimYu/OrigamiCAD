@@ -8,8 +8,7 @@ import numpy as np
 
 from ...core._evaluation import CompiledConstraints
 from ...core._tangent import predict_dihedral_tangent
-from ...core.folding import HybridInfo, _current_dihedrals, _panel_vector, _working_copy
-from ...core.panel_holes import cut_point_ids, panel_only_geometry
+from ...core.folding import HybridInfo, _current_dihedrals, _working_copy
 from .metadata import _hex_creases, _hex_units, hex_constraint_plan, normalize_hex_creases
 
 if TYPE_CHECKING:
@@ -515,9 +514,7 @@ def fold(
     match the pattern's current height, and folding again with a different
     value moves the panels there.
 
-    Hole contours move with their host panels and add no independent solver
-    variables. ``report.x`` includes the restored hole points in the model's
-    original point order.
+    Holes move with their panels and add no solver variables.
 
     Rank and mobility are not calculated. Their SolveReport fields are -1
     (not computed). Use ``analyze_kinematics(result.model)`` separately to
@@ -544,7 +541,7 @@ def fold(
 
     ``x_scale`` defaults to ``"jac"`` to scale variables by inverse Jacobian
     column norms. Use ``1.0`` to disable scaling, or positive per-coordinate
-    scales in full-model or panel-only point order. The same scaling applies
+    scales in coordinate-vector order. The same scaling applies
     to tangent prediction. Scaling does not change the residual equations
     or their weights.
 
@@ -563,111 +560,100 @@ def fold(
     kinematics = _HexagonKinematics(model)
     theta = kinematics._fold_angle(final_dihedral, unit, "final_dihedral")
 
-    full_size = model.num_variables
-    with panel_only_geometry(model) as coordinate_indices:
-        if coordinate_indices is not None:
-            sizes = (coordinate_indices, full_size, model.num_variables)
-            if X0 is not None:
-                X0 = _panel_vector("X0", X0, *sizes)
-            if np.ndim(x_scale) > 0:
-                x_scale = _panel_vector("x_scale", x_scale, *sizes)
+    if print_metadata_summary:
+        kinematics._print_metadata_summary()
+    constraint_info = kinematics._add_kinematic_constraints(
+        target_dihedral=final_dihedral,
+        unit=unit,
+        fixed_triangle_surface_id=fixed_triangle_surface_id,
+        valley_z=valley_z,
+        strict_unique_edges=strict_unique_edges,
+    )
+    if print_constraint_info:
+        print(constraint_info)
 
-        if print_metadata_summary:
-            kinematics._print_metadata_summary()
-        constraint_info = kinematics._add_kinematic_constraints(
-            target_dihedral=final_dihedral,
-            unit=unit,
-            fixed_triangle_surface_id=fixed_triangle_surface_id,
-            valley_z=valley_z,
-            strict_unique_edges=strict_unique_edges,
-        )
-        if print_constraint_info:
-            print(constraint_info)
-
-        hybrid = {
-            "requested_steps": int(steps), "completed_steps": 0,
-            "refinement_nfev": 0, "linear_iterations": 0, "fallback_reason": None,
+    hybrid = {
+        "requested_steps": int(steps), "completed_steps": 0,
+        "refinement_nfev": 0, "linear_iterations": 0, "fallback_reason": None,
+    }
+    guess = None
+    if steps:
+        driven_ids = constraint_info.dihedral_constraint_ids
+        final_targets = {
+            cid: model.constraints[cid].data["target_increment"] for cid in driven_ids
         }
-        guess = None
-        if steps:
-            driven_ids = constraint_info.dihedral_constraint_ids
-            final_targets = {
-                cid: model.constraints[cid].data["target_increment"] for cid in driven_ids
-            }
-            start_coordinates = (
-                np.asarray(X0, dtype=float).copy()
-                if X0 is not None else model.coordinate_vector.copy()
-            )
-            # pi for a flat model; the previous angle when re-solving a model
-            # that is already folded.
-            start_theta = kinematics._starting_fold_angle(driven_ids, start_coordinates)
-        if steps and start_theta is None:
-            hybrid["fallback_reason"] = (
-                "The starting coordinates are not at one uniform dihedral "
-                "angle, so tangent prediction was skipped."
-            )
-        elif steps:
-            try:
-                for cid in driven_ids:
-                    data = model.constraints[cid].data
-                    data["target_increment"] = float(data["sign"] * (np.pi - start_theta))
-                prediction = predict_dihedral_tangent(
-                    model, np.linspace(start_theta, theta, int(steps) + 1),
-                    X0=start_coordinates, constraint_ids=driven_ids,
-                    linear_tol=1e-10, maxiter=5000, x_scale=x_scale,
-                    linear_solver=linear_solver,
-                )
-                hybrid["completed_steps"] = prediction.completed_steps
-                hybrid["linear_iterations"] = prediction.linear_iterations
-                if prediction.success:
-                    guess = prediction.x
-                else:
-                    hybrid["fallback_reason"] = prediction.failure_reason
-            finally:
-                # A failed predictor must never leave the public model
-                # configured for an intermediate angle.
-                for cid, target in final_targets.items():
-                    model.constraints[cid].data["target_increment"] = target
-
-        if guess is None and X0 is not None:
-            guess = np.asarray(X0, dtype=float).copy()
-        elif guess is None:
-            height = mountain_height
-            if height is None:
-                height = kinematics._automatic_mountain_height(
-                    dihedral_angle=theta, unit="rad", valley_height=valley_height,
-                )
-            guess = kinematics._initial_guess(
-                mountain_height=height, valley_height=valley_height,
-            )
-        report = model.solve(
-            X0=guess,
-            update_model=True,
-            max_nfev=max_nfev,
-            tol=tol,
-            compute_rank=False,
-            x_scale=x_scale,
-            linear_solver=linear_solver,
+        start_coordinates = (
+            np.asarray(X0, dtype=float).copy()
+            if X0 is not None else model.coordinate_vector.copy()
         )
-        hybrid["refinement_nfev"] = report.nfev
-
-        if verbose:
-            print(
-                f"[fold] target_dihedral={final_dihedral:.3f} {unit}, "
-                f"max_residual={report.max_abs_residual:.3e}, "
-                f"success={report.success}"
+        # pi for a flat model; the previous angle when re-solving a model
+        # that is already folded.
+        start_theta = kinematics._starting_fold_angle(driven_ids, start_coordinates)
+    if steps and start_theta is None:
+        hybrid["fallback_reason"] = (
+            "The starting coordinates are not at one uniform dihedral "
+            "angle, so tangent prediction was skipped."
+        )
+    elif steps:
+        try:
+            for cid in driven_ids:
+                data = model.constraints[cid].data
+                data["target_increment"] = float(data["sign"] * (np.pi - start_theta))
+            prediction = predict_dihedral_tangent(
+                model, np.linspace(start_theta, theta, int(steps) + 1),
+                X0=start_coordinates, constraint_ids=driven_ids,
+                linear_tol=1e-10, maxiter=5000, x_scale=x_scale,
+                linear_solver=linear_solver,
             )
-        if print_solve_report:
-            model.print_solve_report(report)
-        if print_dihedral_status:
-            kinematics._print_dihedral_status(
-                max_items=dihedral_status_max_items, unit=unit,
-            )
-        if (verbose or print_residual_warning) and report.max_abs_residual > residual_warning_tol:
-            print("WARNING: constraints are not sufficiently satisfied.")
+            hybrid["completed_steps"] = prediction.completed_steps
+            hybrid["linear_iterations"] = prediction.linear_iterations
+            if prediction.success:
+                guess = prediction.x
+            else:
+                hybrid["fallback_reason"] = prediction.failure_reason
+        finally:
+            # A failed predictor must never leave the public model
+            # configured for an intermediate angle.
+            for cid, target in final_targets.items():
+                model.constraints[cid].data["target_increment"] = target
 
-    if coordinate_indices is not None:
-        report.x = model.coordinate_vector.copy()
+    if guess is None and X0 is not None:
+        guess = np.asarray(X0, dtype=float).copy()
+    elif guess is None:
+        height = mountain_height
+        if height is None:
+            height = kinematics._automatic_mountain_height(
+                dihedral_angle=theta, unit="rad", valley_height=valley_height,
+            )
+        guess = kinematics._initial_guess(
+            mountain_height=height, valley_height=valley_height,
+        )
+    report = model.solve(
+        X0=guess,
+        update_model=True,
+        max_nfev=max_nfev,
+        tol=tol,
+        compute_rank=False,
+        x_scale=x_scale,
+        linear_solver=linear_solver,
+    )
+    hybrid["refinement_nfev"] = report.nfev
+
+    if verbose:
+        print(
+            f"[fold] target_dihedral={final_dihedral:.3f} {unit}, "
+            f"max_residual={report.max_abs_residual:.3e}, "
+            f"success={report.success}"
+        )
+    if print_solve_report:
+        model.print_solve_report(report)
+    if print_dihedral_status:
+        kinematics._print_dihedral_status(
+            max_items=dihedral_status_max_items, unit=unit,
+        )
+    if (verbose or print_residual_warning) and report.max_abs_residual > residual_warning_tol:
+        print("WARNING: constraints are not sufficiently satisfied.")
+
     return FoldResult(
         model=model, report=report, constraint_info=constraint_info,
         hybrid=HybridInfo(**hybrid),
@@ -684,20 +670,11 @@ def analyze_kinematics(model: Cadder, tol: float = 1e-8) -> KinematicsAnalysis:
     for rank.
 
     Return ``rank``, ``mobility``, ``num_variables``, and ``num_residuals``.
-    Mobility is the number of variables minus rank. Hole-contour-only points
-    are excluded, matching the folding solver's degrees of freedom. Other
-    unconstrained points remain included. The model and any previous
-    SolveReport are left unchanged; no optimization is run.
+    Mobility is the number of variables minus rank; unconstrained points
+    count toward it. The model and any previous SolveReport are left
+    unchanged; no optimization is run.
     """
     jacobian = model.jacobian()
-    if model.surface_holes:
-        cut_points = cut_point_ids(model)
-        jacobian = jacobian[:, [
-            3 * index + axis
-            for index, pid in enumerate(model.point_ids) if pid not in cut_points
-            for axis in range(3)
-        ]]
-
     num_residuals, num_variables = jacobian.shape
     rank = (
         int(np.linalg.matrix_rank(jacobian.toarray(), tol=tol))

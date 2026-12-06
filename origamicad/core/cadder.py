@@ -16,15 +16,27 @@ from .._json import read_json
 from .._units import length_unit
 from ._direct import solve_direct
 from ._evaluation import AXIS_INDEX, CompiledConstraints
+from .holes import (
+    HOLE_SEGMENTS,
+    Hole,
+    PanelHole,
+    center_from_frame,
+    hole_outline,
+    loaded_holes,
+    panel_frame,
+    position_in_frame,
+)
 from .jacobian import JacobianBuilder
 from .topology import panel_rigidity_plan
 from .two_d_drawer import (
     PATTERN_FORMAT,
+    Line2D,
+    Point2D,
+    Surface2D,
+    TwoDDrawer,
     _loaded_coordinates,
-    _loaded_hole_records,
     _loaded_info,
     _loaded_line,
-    _loaded_surface_holes,
     _loaded_table,
     _loaded_vertices,
 )
@@ -139,7 +151,9 @@ class SolveReport:
     mobility: int
     x: np.ndarray
 
-# Top-level entries of the 3D JSON format that the core itself reads.
+# Top-level entries of the 3D JSON format that the core itself reads. Files
+# written before holes belonged to panels also have "hole_punches" and
+# "surface_holes", which the readers turn into panel holes.
 MODEL_JSON_KEYS = frozenset({
     "metadata", "points", "lines", "surfaces", "hole_punches", "surface_holes",
 })
@@ -164,13 +178,9 @@ class Cadder(CadVisualizationMixin):
         self._point_index: dict[str, int] = {}
         self._buffer = np.zeros(0)
         self.lines: dict = {}
+        # Panels by ID: {"vertices": [...]} and, for a punched panel,
+        # "holes": [PanelHole, ...] in the panel's own frame.
         self.surfaces: dict = {}
-        # Optional inner boundary loops for panel faces. Each key is a surface
-        # ID and each value is a list of loops containing point IDs.
-        self.surface_holes: dict[str, list[list[str]]] = {}
-        # The hole-punch records of the 2D pattern (ID, center, diameter, and
-        # segments), kept so that the pattern comes back whole from 3D.
-        self.hole_punches: list[dict] = []
         self.constraints: Dict[str, Constraint] = {}
         # Data of the pattern family that made this model, such as the
         # hexagon unit cells. It travels with the model through conversions,
@@ -199,7 +209,8 @@ class Cadder(CadVisualizationMixin):
         Build a Cadder model from a TwoDDrawer object.
 
         2D points are lifted into 3D by setting z = 0. The model owns copies
-        of the pattern's lines, surfaces, holes, and ``attrs``.
+        of the pattern's lines, surfaces, and ``attrs``; holes stay with
+        their panels.
         """
         model = cls(unit=getattr(drawer, "unit", "mm"))
         model._set_points(
@@ -210,12 +221,11 @@ class Cadder(CadVisualizationMixin):
             lid: {"start": line.start, "end": line.end, "kind": line.kind}
             for lid, line in drawer.lines.items()
         }
-        model.surfaces = {
-            sid: {"vertices": list(surface.vertices)}
-            for sid, surface in drawer.surfaces.items()
-        }
-        model.surface_holes = copy.deepcopy(getattr(drawer, "surface_holes", {}))
-        model.hole_punches = copy.deepcopy(getattr(drawer, "hole_punches", []))
+        model.surfaces = {}
+        for sid, surface in drawer.surfaces.items():
+            model.surfaces[sid] = {"vertices": list(surface.vertices)}
+            if getattr(surface, "holes", None):
+                model.surfaces[sid]["holes"] = list(surface.holes)
         model.attrs = copy.deepcopy(getattr(drawer, "attrs", {}))
 
         return model
@@ -227,9 +237,11 @@ class Cadder(CadVisualizationMixin):
 
         The data is checked as it is read: a 2D pattern, coordinates that are
         not three finite numbers, unknown line kinds (a line without a kind
-        is a side line, as in 2D), and references to missing points or
-        surfaces raise ValueError. The model owns copies of everything it
-        reads.
+        is a side line, as in 2D), references to missing points or
+        surfaces, and holes that do not fit in their panels raise
+        ValueError. The model owns copies of everything it reads. In files
+        written before holes belonged to panels, the hole punches of panels
+        become panel holes, and their outline points and lines are left out.
         """
         info = _loaded_info(metadata)
         if info.get("dimension") == 2 or info.get("format") == PATTERN_FORMAT:
@@ -254,10 +266,23 @@ class Cadder(CadVisualizationMixin):
             }
             for surface_id, surface in _loaded_table(metadata, "surfaces").items()
         }
-        model.surface_holes = _loaded_surface_holes(
-            metadata.get("surface_holes", {}), model.surfaces, model._point_index,
+        holes, ring_points, ring_lines = loaded_holes(
+            metadata,
+            {pid: model.point_array(pid) for pid in model.point_ids},
+            {lid: (line["start"], line["end"]) for lid, line in model.lines.items()},
+            {sid: surface["vertices"] for sid, surface in model.surfaces.items()},
+            3,
         )
-        model.hole_punches = _loaded_hole_records(metadata.get("hole_punches", []))
+        for surface_id, panel_holes in holes.items():
+            model.surfaces[surface_id]["holes"] = panel_holes
+        for line_id in ring_lines:
+            del model.lines[line_id]
+        used = {pid for surface in model.surfaces.values() for pid in surface["vertices"]}
+        used.update(pid for line in model.lines.values() for pid in (line["start"], line["end"]))
+        if ring_points - used:
+            model._select_points(
+                pid for pid in model.point_ids if pid not in ring_points or pid in used
+            )
         # Every other top-level entry belongs to the pattern family.
         model.attrs = {
             key: copy.deepcopy(value) for key, value in metadata.items()
@@ -282,10 +307,11 @@ class Cadder(CadVisualizationMixin):
 
         The projection keeps the same point, line, and surface IDs. Points are
         copied directly instead of merged, so overlapping projected points from
-        different heights remain distinct.
+        different heights remain distinct. A hole of a level panel stays a
+        hole of the projected panel. A hole of a tilted panel projects to an
+        ellipse, which the pattern draws with side lines through
+        ``<panel ID>_hole<k>_p<i>`` points instead.
         """
-        from .two_d_drawer import Line2D, Point2D, Surface2D, TwoDDrawer
-
         drawer = TwoDDrawer(unit=self.unit, point_tol=point_tol)
 
         for point_id, point in self.points.items():
@@ -312,11 +338,41 @@ class Cadder(CadVisualizationMixin):
             )
 
         drawer.attrs = copy.deepcopy(self.attrs)
-        drawer.surface_holes = copy.deepcopy(self.surface_holes)
-        drawer.hole_punches = copy.deepcopy(self.hole_punches)
         drawer._sync_id_counters()
+        for surface_id in self.surfaces:
+            self._project_holes(drawer, surface_id)
 
         return drawer
+
+    def _project_holes(self, drawer, surface_id: str) -> None:
+        """Give the projection of a panel the projection of its holes."""
+        holes = self._surface_holes(surface_id)
+        if not holes:
+            return
+        frame = panel_frame(surface_id, self._corners(surface_id))
+        if abs(frame[3][2]) >= 1.0 - 1e-9:
+            # A level panel projects without distortion; only its frame
+            # may turn over, which the projected frame follows.
+            projected = panel_frame(surface_id, drawer._corners(surface_id))
+            drawer.surfaces[surface_id].holes = [
+                PanelHole(
+                    position_in_frame(projected, center_from_frame(frame, hole.position)[:2]),
+                    hole.diameter,
+                )
+                for hole in holes
+            ]
+            return
+        for index, hole in enumerate(holes):
+            point_ids = []
+            for corner, (x, y, _) in enumerate(hole_outline(frame, hole)):
+                point_id = f"{surface_id}_hole{index}_p{corner}"
+                while point_id in drawer.points:
+                    point_id += "_"
+                drawer.points[point_id] = Point2D(point_id, float(x), float(y))
+                point_ids.append(point_id)
+            for start, end in zip(point_ids, point_ids[1:] + point_ids[:1]):
+                line_id = drawer._new_line_id()
+                drawer.lines[line_id] = Line2D(line_id, start, end, "side")
 
     # ------------------------------------------------------------
     # Basic data handling
@@ -436,6 +492,52 @@ class Cadder(CadVisualizationMixin):
         # normalized); the caller's dictionary must not see that.
         work.attrs = dict(self.attrs)
         return work
+
+    def holes(self) -> List[Hole]:
+        """Every hole punch where it is now: its panel, center, and diameter."""
+        return [
+            Hole(surface_id, tuple(record["center"]), record["diameter"])
+            for surface_id in self.surfaces
+            for record in self._hole_records(surface_id)
+        ]
+
+    def _surface_holes(self, surface_id: str) -> List[PanelHole]:
+        """A panel's holes, in the panel's own frame."""
+        surface = self.surfaces[surface_id]
+        holes = surface.get("holes") if isinstance(surface, dict) else getattr(surface, "holes", None)
+        return list(holes or [])
+
+    def _corners(self, surface_id: str) -> np.ndarray:
+        """A panel's corner coordinates in order, as an (N, 3) array."""
+        corners = []
+        for point_id in self._surface_vertices(surface_id):
+            index = self._point_index.get(point_id)
+            if index is None:
+                raise ValueError(f"Surface '{surface_id}' uses the missing point '{point_id}'.")
+            corners.append(self._buffer[3 * index: 3 * index + 3])
+        return np.array(corners)
+
+    def _hole_records(self, surface_id: str) -> List[dict]:
+        """A panel's holes as file data: center where it is now, and diameter."""
+        holes = self._surface_holes(surface_id)
+        if not holes:
+            return []
+        frame = panel_frame(surface_id, self._corners(surface_id))
+        return [
+            {
+                "center": [float(value) for value in center_from_frame(frame, hole.position)],
+                "diameter": float(hole.diameter),
+            }
+            for hole in holes
+        ]
+
+    def _hole_outlines(self, surface_id: str, segments: int = HOLE_SEGMENTS) -> List[np.ndarray]:
+        """Each hole of a panel as ``segments`` corners on its circle, (segments, 3)."""
+        holes = self._surface_holes(surface_id)
+        if not holes:
+            return []
+        frame = panel_frame(surface_id, self._corners(surface_id))
+        return [hole_outline(frame, hole, segments) for hole in holes]
 
     def point_array(self, point_id: str) -> np.ndarray:
         """

@@ -174,16 +174,27 @@ The default `0.0` disables holes. The diameter uses the pattern's length units
 and must be smaller than `sqrt(3) * l / 2`, the diameter of the circle
 inscribed in the parallelogram, so the panel stays in one piece.
 Interior panels and panels bordering only the cavity are left unpunched.
-When using `Cadder.from_drawer(pattern)` and `fold`, hole contours move with
-their panels without adding folding degrees of freedom. The 3D preview and
-zero-thickness STEP export preserve the openings, including in stacked layers.
 
+A hole is a circle that belongs to its panel.
 `pattern.add_hole_punch(center, diameter, surface_id=...)` punches a panel of
-any pattern. The cut must lie inside that panel and apart from the panel's
-other holes, where it may touch them at a single point; otherwise it raises
-`ValueError` naming the problem. STEP and SAT export check the same of every
-panel's holes, so a hole changed or loaded from a file cannot produce a face
-whose hole lies outside it.
+any pattern and returns the panel's ID; without `surface_id`, the hole goes to
+the panel it lies in. The circle must lie inside the panel and apart from the
+panel's other holes. It may touch them, or the panel's edge, at single points,
+unless a piece of the panel would fall out, as when a hole touches the edge
+twice. Otherwise `add_hole_punch` raises `ValueError` naming the problem. To
+cut a shape that is not a hole of one panel, draw it with side lines.
+
+Each panel keeps its holes in its own frame, as `PanelHole(position,
+diameter)` in `pattern.surfaces[id].holes`: the origin is the panel's first
+corner and the first axis runs along its first edge. A hole therefore moves
+with its panel through folding, stacking, and any other change of the panel's
+corners, and it adds no points, lines, or folding degrees of freedom.
+`pattern.holes()` and `model.holes()` list every hole where it is now, as
+`Hole(surface, center, diameter)`. Files store each hole with its panel, at
+the center where it is now. DXF files cut holes as `CIRCLE` entities, STEP
+and SAT files give each one an inner boundary of 32 corners on its circle, and
+both previews draw them. The readers, and STEP and SAT export, check that
+every hole fits in its panel.
 
 ## Your own patterns
 
@@ -452,8 +463,8 @@ print(analysis.rank, analysis.mobility)
 ```
 
 This analyzes the model's coordinates without solving again or changing the
-model. Its result has `rank`, `mobility`, `num_variables`, and `num_residuals`,
-excluding hole-contour-only points from the variable count. The diagnostic
+model. Its result has `rank`, `mobility`, `num_variables`, and `num_residuals`.
+Holes add no variables. The diagnostic
 still uses a dense rank calculation, so it can take substantial time and
 memory for large models. It does not update the earlier solve report.
 
@@ -524,9 +535,8 @@ without a display; the figure is then yours to close with `plt.close(fig)`.
 Matplotlib is imported only when something is drawn, so `import origamicad`
 does not load it.
 
-The 2D preview shows each hole punch through its own points, so the hole
-moves with them. The 3D preview scales its axes to the model, whatever its
-unit.
+Both previews draw each hole punch where its panel is. The 3D preview scales
+its axes to the model, whatever its unit.
 
 ## Files
 
@@ -542,11 +552,14 @@ in files without that entry. Folded models are 3D: save them with
 `to_2d_drawer()` or `save_xy_dxf()`.
 
 The readers check the data as they read it: coordinates must be finite,
-line kinds known, and lines, panels, and holes must use existing points and
-panels. A problem raises `ValueError` naming the record. The object read owns
-its data, and its new IDs continue after the largest ones in the file. A
-model file keeps the hole-punch records of its pattern as well as the hole
-contours, so `to_2d_drawer()` returns the pattern with its holes.
+line kinds known, lines and panels must use existing points, and every hole
+must fit in its panel, in a 3D file also in the panel's plane. A problem
+raises `ValueError` naming the record. The object read owns its data, and its
+new IDs continue after the largest ones in the file. A panel's entry lists
+its holes, each with the `center` where it is now and its `diameter`, so
+`to_2d_drawer()` returns a flat model's pattern with its holes. A hole of a
+tilted panel projects to an ellipse, which the projection draws with side
+lines instead.
 
 Saving makes the whole file before writing it, so data a file cannot hold,
 such as a coordinate that is not finite, raises and leaves an existing file
@@ -700,13 +713,24 @@ insertion simulation of 0.2 was removed with everything built for it:
 | `pattern.hex_units`, `pattern.hex_creases` | `pattern.attrs["hex_units"]`, `pattern.attrs["hex_creases"]` |
 | `solve_kinematics(...)` printed a line | `fold(..., verbose=True)` |
 | `pattern.draw(save_fig=True, save_path=p)` | `pattern.draw(save_path=p)` |
+| `pattern.hole_punches`, `pattern.surface_holes` | `pattern.holes()`, `pattern.surfaces[id].holes` |
+| `add_hole_punch(c, d, segments, hole_id, surface_id)` returned the hole ID | `add_hole_punch(c, d, surface_id)` returns the panel ID |
 
 `get_coordinate_vector()` returned a copy; `coordinate_vector` is the model's
 own storage, so add `.copy()` where code keeps the old values. JSON files
 from 0.2 load unchanged, unless they hold a problem the 0.2 readers let
 through, such as an unknown line kind or a hole of a missing panel; that now
 raises `ValueError` naming it. 2D files gain the `format`, `dimension`, and
-`rel_tol` entries in their metadata, and 3D files a `hole_punches` entry.
+`rel_tol` entries in their metadata, and holes move into the entries of their
+panels.
+
+0.2 drew a hole punch as a ring of points `<hole_id>_p<k>` joined by side
+lines, listed in `surface_holes` and recorded in `hole_punches`. 0.3 keeps it
+as a circle of its panel, so a punched pattern has fewer points and lines,
+DXF files cut holes as circles, and `fold`'s `X0` and `x_scale` take one
+size only, without hole points. Reading a 0.2 file turns the rings of its
+panels into panel holes and leaves their points and lines out; a hole punch
+of no panel stays as the side lines it is drawn with.
 
 The drawing arguments after `figsize` (and `view`) are keyword-only.
 
@@ -744,7 +768,7 @@ origamicad/
     cadder.py           # Cadder: 3D coordinate array, constraints, nonlinear solve
     visualization.py    # 3D preview drawn by Cadder.draw()
     topology.py         # panel rigidity plans
-    panel_holes.py      # keeps panel holes attached without extra freedom
+    holes.py            # circular holes kept in their panels' frames
     jacobian.py         # analytic per-constraint and assembled Jacobians
     _evaluation.py      # solve-scoped constraint batches and sparse assembly
     _direct.py          # trust-region solver with sparse direct linear solves

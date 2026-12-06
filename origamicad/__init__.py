@@ -2,6 +2,7 @@
 
 from .core.cadder import Cadder, Constraint, ConstraintKind, Point3D, SolveReport
 from .core.folding import CreaseFoldResult, HybridInfo, fold_creases
+from .core.holes import Hole, PanelHole
 from .core.jacobian import JacobianBuilder
 from .core.two_d_drawer import Line2D, Point2D, Surface2D, TwoDDrawer
 
@@ -13,9 +14,11 @@ __all__ = [
     "Constraint",
     "ConstraintKind",
     "CreaseFoldResult",
+    "Hole",
     "HybridInfo",
     "JacobianBuilder",
     "Line2D",
+    "PanelHole",
     "Point2D",
     "Point3D",
     "SolveReport",

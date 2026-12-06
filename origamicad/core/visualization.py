@@ -56,18 +56,14 @@ class CadVisualizationMixin:
         # cost of a figure does not grow with one artist per panel and line.
         if show_surfaces and self.surfaces:
             paths, codes = [], []
-            for surface_id, surface in self.surfaces.items():
-                outline = [coordinates[pid] for pid in surface["vertices"]]
-                outer_normal = np.cross(outline[1] - outline[0], outline[-1] - outline[0])
+            for surface_id in self.surfaces:
+                outline = [coordinates[pid] for pid in self._surface_vertices(surface_id)]
                 loops = [outline]
-                for hole in self.surface_holes.get(surface_id, []):
-                    # Opposite winding makes inner contours transparent in
-                    # the projected compound path, instead of filling them.
-                    inner = [coordinates[pid] for pid in hole]
-                    inner_normal = np.cross(inner[1] - inner[0], inner[-1] - inner[0])
-                    if np.dot(inner_normal, outer_normal) > 0:
-                        inner.reverse()
-                    loops.append(inner)
+                for ring in self._hole_outlines(surface_id):
+                    # A hole's outline turns the way the panel's corners do;
+                    # the opposite winding makes it transparent in the
+                    # projected compound path, instead of filling it.
+                    loops.append(list(ring[::-1]))
                 paths.append([point for loop in loops for point in loop + loop[:1]])
                 codes.append([
                     code for loop in loops
@@ -90,6 +86,10 @@ class CadVisualizationMixin:
             segments.setdefault(line["kind"], []).append((p0, p1))
             if show_line_ids:
                 ax.text(*(0.5 * (p0 + p1)), line_id, fontsize=8)
+        # Hole punches are cut like side lines.
+        for surface_id in self.surfaces:
+            for ring in self._hole_outlines(surface_id):
+                segments.setdefault("side", []).extend(zip(ring, np.roll(ring, -1, axis=0)))
         for kind, kind_segments in segments.items():
             style = line_style(kind)
             ax.add_collection3d(Line3DCollection(

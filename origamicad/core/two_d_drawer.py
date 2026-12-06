@@ -3,7 +3,7 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import contextmanager
 import copy
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 import math
 from pathlib import Path
 import re
@@ -11,7 +11,19 @@ from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple
 
 from .._json import json_ready, read_json, write_json
 from .._units import length_unit
-from .._validation import finite, integer
+from .._validation import finite
+from .holes import (
+    Hole,
+    PanelHole,
+    center_from_frame,
+    frame_polygon,
+    hole_misfit,
+    inside_polygon,
+    loaded_holes,
+    panel_frame,
+    position_in_frame,
+    read_holes,
+)
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -22,7 +34,9 @@ if TYPE_CHECKING:
 
 LineKind = Literal["valley", "mountain", "side", "rigid", "construction"]
 
-# Top-level entries of the 2D JSON format that the core itself reads.
+# Top-level entries of the 2D JSON format that the core itself reads. Files
+# written before holes belonged to panels also have "hole_punches" and
+# "surface_holes", which the readers turn into panel holes.
 PATTERN_JSON_KEYS = frozenset({
     "metadata", "points", "lines", "surfaces", "hole_punches", "surface_holes",
 })
@@ -192,12 +206,12 @@ def _check_loadable(data: Mapping) -> None:
     The savers run this, so a file that is written can be read back.
     """
     points, surfaces = data["points"], data["surfaces"]
+    dimension = data["metadata"]["dimension"]
     for line_id, line in data["lines"].items():
         _loaded_line(line_id, line, points)
     for surface_id, surface in surfaces.items():
-        _loaded_vertices(surface_id, surface, points)
-    _loaded_surface_holes(data.get("surface_holes", {}), surfaces, points)
-    _loaded_hole_records(data.get("hole_punches", []))
+        vertices = _loaded_vertices(surface_id, surface, points)
+        read_holes(surface_id, surface, [points[pid] for pid in vertices], dimension)
 
 
 _AUTO_ID = re.compile(r"(\d+)")
@@ -323,8 +337,11 @@ class Line2D:
 
 @dataclass
 class Surface2D:
+    """A rigid panel: its corners in order, and the holes punched through it."""
+
     id: str
     vertices: List[str]
+    holes: List[PanelHole] = field(default_factory=list)
 
 
 class TwoDDrawer:
@@ -340,6 +357,8 @@ class TwoDDrawer:
         - There is no "void" surface type.
         - A void/cavity is represented by simply not adding a surface there.
         - Boundary lines around a void can still be drawn as "side" lines.
+        - A hole punch is a circle that belongs to its panel
+          (:meth:`add_hole_punch`); it has no points or lines.
 
     ``unit`` is a supported length unit, stored as its abbreviation ("mm",
     "in", ...). A point added within ``point_tol + rel_tol * max(|x|, |y|)``
@@ -361,8 +380,6 @@ class TwoDDrawer:
         self.points: Dict[str, Point2D] = {}
         self.lines: Dict[str, Line2D] = {}
         self.surfaces: Dict[str, Surface2D] = {}
-        self.hole_punches: list[dict] = []
-        self.surface_holes: dict[str, list[list[str]]] = {}
         # Data of the pattern family that drew this pattern, such as the
         # hexagon unit cells. It travels with the pattern through conversions,
         # copies, and JSON files; the core does not interpret it.
@@ -427,19 +444,18 @@ class TwoDDrawer:
     def _all_or_nothing(self):
         """Undo everything a drawing operation did if it raises.
 
-        Drawing operations append points, lines, surfaces, hole records, and
-        ``attrs`` entries, and may give an existing line another kind, which
-        :meth:`add_line` records. Dictionaries and lists keep their order, so
-        their sizes say what was appended. Nested operations share the
-        outermost record.
+        Drawing operations append points, lines, surfaces, holes of panels,
+        and ``attrs`` entries, and may give an existing line another kind,
+        which :meth:`add_line` records. Dictionaries and lists keep their
+        order, so their sizes say what was appended. Nested operations share
+        the outermost record.
         """
         if self._undo_log is not None:
             yield
             return
         record = (
             len(self.points), len(self.lines), len(self.surfaces),
-            len(self.hole_punches),
-            {sid: len(loops) for sid, loops in self.surface_holes.items()},
+            {sid: len(surface.holes) for sid, surface in self.surfaces.items()},
             (self._point_count, self._line_count, self._surface_count),
             {key: (value, len(value) if isinstance(value, (list, dict)) else None)
              for key, value in self.attrs.items()},
@@ -454,19 +470,16 @@ class TwoDDrawer:
             self._undo_log = None
 
     def _undo(self, record, kinds) -> None:
-        num_points, num_lines, num_surfaces, num_holes, loops, counters, attrs = record
+        num_points, num_lines, num_surfaces, holes, counters, attrs = record
         for line, kind in reversed(kinds):
             line.kind = kind
         for table, size in ((self.points, num_points), (self.lines, num_lines),
                             (self.surfaces, num_surfaces)):
             for key in list(table)[size:]:
                 del table[key]
-        del self.hole_punches[num_holes:]
-        for sid in list(self.surface_holes):
-            if sid in loops:
-                del self.surface_holes[sid][loops[sid]:]
-            else:
-                del self.surface_holes[sid]
+        for sid, count in holes.items():
+            if sid in self.surfaces:
+                del self.surfaces[sid].holes[count:]
         self._point_count, self._line_count, self._surface_count = counters
         for key in [key for key in self.attrs if key not in attrs]:
             del self.attrs[key]
@@ -537,10 +550,12 @@ class TwoDDrawer:
         Build a 2D drawer from metadata produced by to_dict() or save_json().
 
         The data is checked as it is read: a 3D model, coordinates that are
-        not finite numbers, unknown line kinds, and references to missing
-        points or surfaces raise ValueError. The drawer owns copies of
-        everything it reads, and its new IDs continue after the largest
-        ones in the data.
+        not finite numbers, unknown line kinds, references to missing
+        points or surfaces, and holes that do not fit in their panels raise
+        ValueError. The drawer owns copies of everything it reads, and its
+        new IDs continue after the largest ones in the data. In files
+        written before holes belonged to panels, the hole punches of panels
+        become panel holes, and their outline points and lines are left out.
         """
         info = _loaded_info(metadata)
         if info.get("dimension") == 3 or info.get("format") == MODEL_FORMAT:
@@ -572,10 +587,21 @@ class TwoDDrawer:
             vertices = _loaded_vertices(surface_id, surface, drawer.points)
             drawer.surfaces[surface_id] = Surface2D(surface_id, vertices)
 
-        drawer.hole_punches = _loaded_hole_records(metadata.get("hole_punches", []))
-        drawer.surface_holes = _loaded_surface_holes(
-            metadata.get("surface_holes", {}), drawer.surfaces, drawer.points,
+        holes, ring_points, ring_lines = loaded_holes(
+            metadata,
+            {pid: (point.x, point.y) for pid, point in drawer.points.items()},
+            {lid: (line.start, line.end) for lid, line in drawer.lines.items()},
+            {sid: surface.vertices for sid, surface in drawer.surfaces.items()},
+            2,
         )
+        for surface_id, panel_holes in holes.items():
+            drawer.surfaces[surface_id].holes = panel_holes
+        for line_id in ring_lines:
+            del drawer.lines[line_id]
+        used = {pid for surface in drawer.surfaces.values() for pid in surface.vertices}
+        used.update(pid for line in drawer.lines.values() for pid in (line.start, line.end))
+        for point_id in ring_points - used:
+            del drawer.points[point_id]
 
         # Every other top-level entry belongs to the pattern family.
         drawer.attrs = {
@@ -1184,102 +1210,109 @@ class TwoDDrawer:
         self,
         center: Tuple[float, float],
         diameter: float,
-        segments: int = 32,
-        hole_id: Optional[str] = None,
         surface_id: Optional[str] = None,
     ) -> str:
-        """
-        Add a polygonal circular hole-punch cut line.
+        """Punch a circular hole through a panel; return the panel's ID.
 
-        The cut is represented by side lines around a regular polygon so it
-        remains available to the existing 2D and CAD exporters. The hole
-        metadata is also retained for drawing and JSON round-tripping.
-        Pass ``surface_id`` to attach the cut to a panel for folding,
-        stacking, and export as an inner face boundary in 3D. The cut must
-        then lie inside that panel and apart from the panel's other holes;
-        touching them at a single point is allowed. The cut's points are
-        ``<hole_id>_p0``, ``<hole_id>_p1``, ...; without ``hole_id``, the
-        first free ID ``hole_<n>`` is used.
+        The hole belongs to its panel: it moves with the panel through
+        folding, stacking, and other transformations, and it adds no points
+        or lines. Exporters cut it as a circle. Without ``surface_id`` the
+        panel is the one the circle lies in. The circle must lie inside the
+        panel and apart from the panel's other holes; it may touch them, or
+        the panel's edge, at single points, as long as no piece of the panel
+        would fall out. Otherwise ValueError names the problem and the
+        pattern is left as it was. To cut outside the panels, draw the cut
+        with side lines.
         """
         diameter = finite("diameter", diameter, positive=True)
-        segments = integer("segments", segments, minimum=8)
         try:
             cx, cy = center
         except (TypeError, ValueError):
             raise ValueError(f"center must be a pair (x, y); got {center!r}.") from None
         cx, cy = finite("center x", cx), finite("center y", cy)
-        if surface_id is not None and surface_id not in self.surfaces:
+        if surface_id is None:
+            surface_id = self._host_panel(cx, cy, diameter)
+        elif surface_id not in self.surfaces:
             raise ValueError(f"Surface '{surface_id}' does not exist.")
+        hole = self._fitted_hole(surface_id, cx, cy, diameter)
+        self.surfaces[surface_id].holes.append(hole)
+        return surface_id
 
-        if hole_id is None:
-            hole_id = self._new_hole_id(segments)
-        elif any(hole.get("id") == hole_id for hole in self.hole_punches):
-            raise ValueError(f"Hole id '{hole_id}' already exists.")
-
-        radius = diameter / 2.0
-        corners = [
-            (
-                cx + radius * math.cos(2.0 * math.pi * index / segments),
-                cy + radius * math.sin(2.0 * math.pi * index / segments),
+    def _fitted_hole(self, surface_id: str, cx: float, cy: float, diameter: float) -> PanelHole:
+        """The hole as it would be added to a panel; ValueError if it does not fit."""
+        surface = self.surfaces[surface_id]
+        corners = self._corners(surface_id)
+        frame = panel_frame(surface_id, corners)
+        hole = PanelHole(position_in_frame(frame, (cx, cy)), diameter)
+        reason = hole_misfit(
+            frame_polygon(frame, corners),
+            [(h.position, 0.5 * h.diameter) for h in (*surface.holes, hole)],
+        )
+        if reason is not None:
+            raise ValueError(
+                f"Hole punch at ({cx:g}, {cy:g}) with diameter {diameter:g} does not "
+                f"fit in panel '{surface_id}': {reason}."
             )
-            for index in range(segments)
+        return hole
+
+    def _host_panel(self, cx: float, cy: float, diameter: float) -> str:
+        """The one panel a hole at (cx, cy) lies in and fits in."""
+        fits, refusals = [], []
+        for surface_id, surface in self.surfaces.items():
+            corners = self._corners(surface_id)
+            if not inside_polygon((cx, cy), corners):
+                continue
+            try:
+                self._fitted_hole(surface_id, cx, cy, diameter)
+            except ValueError as error:
+                refusals.append(error)
+            else:
+                fits.append(surface_id)
+        if len(fits) == 1:
+            return fits[0]
+        if fits:
+            raise ValueError(
+                f"Hole punch at ({cx:g}, {cy:g}) lies in several panels, {fits[:5]}; "
+                "give surface_id."
+            )
+        if refusals:
+            raise refusals[0]
+        raise ValueError(
+            f"Hole punch at ({cx:g}, {cy:g}) lies in no panel. Give surface_id, or "
+            "draw a cut outside the panels with side lines."
+        )
+
+    def _corners(self, surface_id: str) -> List[Tuple[float, float]]:
+        """A panel's corner coordinates in order."""
+        corners = []
+        for point_id in self.surfaces[surface_id].vertices:
+            point = self.points.get(point_id)
+            if point is None:
+                raise ValueError(f"Surface '{surface_id}' uses the missing point '{point_id}'.")
+            corners.append((point.x, point.y))
+        return corners
+
+    def _hole_records(self, surface_id: str) -> List[dict]:
+        """A panel's holes as file data: center where it is now, and diameter."""
+        holes = self.surfaces[surface_id].holes
+        if not holes:
+            return []
+        frame = panel_frame(surface_id, self._corners(surface_id))
+        return [
+            {
+                "center": [float(value) for value in center_from_frame(frame, hole.position)[:2]],
+                "diameter": float(hole.diameter),
+            }
+            for hole in holes
         ]
-        if surface_id is not None:
-            self._check_hole_fits(hole_id, surface_id, corners)
-        with self._all_or_nothing():
-            point_ids = [
-                self.add_point(x, y, point_id=f"{hole_id}_p{index}")
-                for index, (x, y) in enumerate(corners)
-            ]
-            self._add_boundary_lines(point_ids, "side")
 
-            self.hole_punches.append(
-                {
-                    "id": hole_id,
-                    "center": [cx, cy],
-                    "diameter": diameter,
-                    "segments": segments,
-                }
-            )
-            if surface_id is not None:
-                self.surface_holes.setdefault(surface_id, []).append(point_ids)
-        return hole_id
-
-    def _new_hole_id(self, segments: int) -> str:
-        """The first ID ``hole_<n>``, from the number of holes on, free for a hole and its points."""
-        taken = {hole.get("id") for hole in self.hole_punches}
-        number = len(self.hole_punches)
-        while True:
-            hole_id = f"hole_{number}"
-            if hole_id not in taken and not any(
-                f"{hole_id}_p{index}" in self.points for index in range(segments)
-            ):
-                return hole_id
-            number += 1
-
-    def _check_hole_fits(self, hole_id: str, surface_id: str, corners) -> None:
-        """Refuse a cut that is not inside its panel, apart from the panel's other holes."""
-        from shapely.geometry import Polygon
-        from shapely.validation import explain_validity
-
-        def ring(point_ids):
-            return [(self.points[pid].x, self.points[pid].y) for pid in point_ids]
-
-        outline = ring(self.surfaces[surface_id].vertices)
-        holes = [ring(loop) for loop in self.surface_holes.get(surface_id, [])]
-        panel = Polygon(outline, holes)
-        if not panel.is_valid:
-            raise ValueError(
-                f"Panel '{surface_id}' and its holes do not form a valid polygon "
-                f"({explain_validity(panel)}), so no hole can be added to it."
-            )
-        punched = Polygon(outline, [*holes, corners])
-        if not punched.is_valid:
-            raise ValueError(
-                f"Hole punch '{hole_id}' does not fit in panel '{surface_id}': it "
-                "must lie inside the panel and apart from the panel's other holes "
-                f"({explain_validity(punched)})."
-            )
+    def holes(self) -> List[Hole]:
+        """Every hole punch where it is now: its panel, center, and diameter."""
+        return [
+            Hole(surface_id, tuple(record["center"]), record["diameter"])
+            for surface_id in self.surfaces
+            for record in self._hole_records(surface_id)
+        ]
 
     # ------------------------------------------------------------
     # Counters / summary
@@ -1361,12 +1394,14 @@ class TwoDDrawer:
                 for lid, line in self.lines.items()
             },
             "surfaces": {
-                sid: {
-                    "vertices": list(surface.vertices),
-                }
+                sid: {"vertices": list(surface.vertices)}
                 for sid, surface in self.surfaces.items()
             },
         }
+        for sid, record in data["surfaces"].items():
+            holes = self._hole_records(sid)
+            if holes:
+                record["holes"] = holes
 
         if attrs:
             reserved = PATTERN_JSON_KEYS & self.attrs.keys()
@@ -1376,18 +1411,6 @@ class TwoDDrawer:
                 if not isinstance(key, str):
                     raise TypeError(f"attrs has the key {key!r}; JSON keys must be strings.")
                 data[key] = json_ready(value, f"attrs[{key!r}]")
-
-        if self.hole_punches:
-            data["hole_punches"] = (
-                json_ready(self.hole_punches, "hole_punches") if attrs
-                else copy.deepcopy(self.hole_punches)
-            )
-
-        if self.surface_holes:
-            data["surface_holes"] = {
-                sid: [list(loop) for loop in loops]
-                for sid, loops in self.surface_holes.items()
-            }
 
         return data
 
@@ -1489,7 +1512,7 @@ class TwoDDrawer:
                 then owns the figure and closes it with plt.close(fig).
         """
         import matplotlib.pyplot as plt
-        from matplotlib.collections import LineCollection, PolyCollection
+        from matplotlib.collections import LineCollection, PatchCollection, PolyCollection
         from matplotlib.patches import Circle
 
         fig, ax = plt.subplots(figsize=figsize)
@@ -1518,30 +1541,15 @@ class TwoDDrawer:
                 cx, cy = (sum(values) / len(polygon) for values in zip(*polygon))
                 ax.text(cx, cy, surface.id, ha="center", va="center")
 
-        # Mask the hole interiors so hole punches are visible as holes in the
-        # 2D preview. A hole is masked through its own points, so the mask
-        # moves with them; only a recorded hole whose points are gone is
-        # masked from its record. The side-line boundaries are drawn below
-        # and remain available to CAD export.
-        hole_loops = [loop for loops in self.surface_holes.values() for loop in loops]
-        attached = {pid for loop in hole_loops for pid in loop}
-        circles = []
-        for hole in self.hole_punches:
-            loop = [f"{hole['id']}_p{index}" for index in range(int(hole.get("segments", 0)))]
-            if loop and all(pid in self.points for pid in loop):
-                if not attached.issuperset(loop):
-                    hole_loops.append(loop)
-            else:
-                circles.append(hole)
-        if hole_loops:
-            ax.add_collection(PolyCollection(
-                [[xy(pid) for pid in loop] for loop in hole_loops],
-                facecolors="white", edgecolors="none", zorder=1.5,
-            ))
-        for hole in circles:
-            ax.add_patch(Circle(
-                tuple(hole["center"]), hole["diameter"] / 2.0,
-                facecolor="white", edgecolor="none", zorder=1.5,
+        # Hole punches: white disks with the outline of a side line, above
+        # the panel tint and below the lines.
+        holes = self.holes()
+        if holes:
+            side = LINE_STYLES["side"]
+            ax.add_collection(PatchCollection(
+                [Circle(hole.center, hole.diameter / 2.0) for hole in holes],
+                facecolors="white", edgecolors=side["color"],
+                linewidths=side["linewidth"], zorder=1.5,
             ))
 
         # Draw lines

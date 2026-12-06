@@ -20,7 +20,10 @@ from .._json import json_ready, write_json
 from .._validation import finite
 from ._units import length_unit, mm_per_unit
 
-HoleLoopGeometry = tuple[tuple[str, ...], np.ndarray]
+# A hole's outline: the keys of its corners and their coordinates. Corners
+# of panels are keyed by point ID; corners of hole outlines, which are not
+# points, by (panel ID, "hole", hole index, corner index).
+HoleLoopGeometry = tuple[tuple, np.ndarray]
 PanelGeometry = tuple[
     str,
     tuple[str, ...],
@@ -76,6 +79,9 @@ def model_to_dict(model) -> dict:
         data["surfaces"][surface_id] = {
             "vertices": model._surface_vertices(surface_id),
         }
+        holes = model._hole_records(surface_id)
+        if holes:
+            data["surfaces"][surface_id]["holes"] = holes
 
     reserved = MODEL_JSON_KEYS & model.attrs.keys()
     if reserved:
@@ -84,10 +90,6 @@ def model_to_dict(model) -> dict:
         if not isinstance(key, str):
             raise TypeError(f"attrs has the key {key!r}; JSON keys must be strings.")
         data[key] = json_ready(value, f"attrs[{key!r}]")
-    if getattr(model, "hole_punches", None):
-        data["hole_punches"] = json_ready(model.hole_punches, "hole_punches")
-    if getattr(model, "surface_holes", None):
-        data["surface_holes"] = json_ready(model.surface_holes, "surface_holes")
 
     _check_loadable(data)
     return data
@@ -150,8 +152,8 @@ def save_step(
     use the ``layer_<index>::<surface_id>`` convention.  The resulting STEP
     file contains one product definition per layer, with individual panel
     faces, allowing Abaqus/CAE to import the layers as separate parts.
-    Hole punches in ``model.surface_holes`` become inner face boundaries
-    for zero-thickness surfaces.
+    Hole punches become inner face boundaries of zero-thickness surfaces,
+    polygons with 32 corners on each hole's circle.
     """
     thickness = finite("thickness", thickness, nonnegative=True)
     if separate_layer_parts and thickness != 0.0:
@@ -322,7 +324,6 @@ def save_cad(
 def _panel_geometry(
     model,
 ) -> Iterable[PanelGeometry]:
-    surface_holes = getattr(model, "surface_holes", {})
     for surface_id in model.surfaces:
         point_ids = tuple(model._surface_vertices(surface_id))
         if len(point_ids) < 3:
@@ -331,25 +332,13 @@ def _panel_geometry(
             [model.point_array(point_id) for point_id in point_ids],
             dtype=float,
         )
-        hole_loops = []
-        for loop in surface_holes.get(surface_id, []):
-            hole_point_ids = tuple(loop)
-            if len(hole_point_ids) < 3:
-                raise ValueError(
-                    f"Hole in surface '{surface_id}' has fewer than 3 vertices."
-                )
-            hole_loops.append(
-                (
-                    hole_point_ids,
-                    np.array(
-                        [
-                            model.point_array(point_id)
-                            for point_id in hole_point_ids
-                        ],
-                        dtype=float,
-                    ),
-                )
+        hole_loops = [
+            (
+                tuple((surface_id, "hole", index, corner) for corner in range(len(ring))),
+                ring,
             )
+            for index, ring in enumerate(model._hole_outlines(surface_id))
+        ]
         yield surface_id, point_ids, polygon, hole_loops
 
 
@@ -370,16 +359,11 @@ def _layer_part_groups(
             )
         layer_index = int(match.group(1))
 
-        boundary_points = [("Surface", point_id) for point_id in point_ids] + [
-            ("Hole in", point_id)
-            for hole_point_ids, _ in hole_loops
-            for point_id in hole_point_ids
-        ]
-        for owner, point_id in boundary_points:
+        for point_id in point_ids:
             point_match = layer_pattern.fullmatch(point_id)
             if point_match is None or int(point_match.group(1)) != layer_index:
                 raise ValueError(
-                    f"{owner} {surface_id!r} references point {point_id!r} "
+                    f"Surface {surface_id!r} references point {point_id!r} "
                     "outside its layer."
                 )
 

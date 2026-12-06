@@ -10,7 +10,6 @@ import numpy as np
 from scipy.spatial import cKDTree
 
 from ..._validation import finite, integer
-from ...core.panel_holes import cut_point_ids, hole_attachments, place_holes
 from .metadata import CreaseKind, _hex_units, checked_hex_plan
 
 if TYPE_CHECKING:
@@ -132,10 +131,10 @@ def _panel_levels(
 
 
 def _panel_model_from_pattern(pattern: TwoDDrawer, include_holes: bool) -> Cadder:
-    """Return a model of a pattern's panels and, optionally, their hole contours.
+    """Return a model of a pattern's panels, with or without their holes.
 
     Points and lines that belong to no panel, such as construction geometry
-    or hole punches added without a host ``surface_id``, are left out.
+    or cuts drawn with side lines outside the panels, are left out.
     """
     from ...core.cadder import Cadder
 
@@ -145,10 +144,9 @@ def _panel_model_from_pattern(pattern: TwoDDrawer, include_holes: bool) -> Cadde
         for surface_id in model.surfaces
         for point_id in model._surface_vertices(surface_id)
     }
-    if include_holes:
-        kept_points |= cut_point_ids(model)
-    else:
-        model.surface_holes = {}
+    if not include_holes:
+        for surface in model.surfaces.values():
+            surface.pop("holes", None)
 
     model._select_points(pid for pid in model.point_ids if pid in kept_points)
     model.lines = {
@@ -156,14 +154,6 @@ def _panel_model_from_pattern(pattern: TwoDDrawer, include_holes: bool) -> Cadde
         for line_id, line in model.lines.items()
         if line["start"] in kept_points and line["end"] in kept_points
     }
-    # Keep the records of the hole punches whose points the model kept.
-    model.hole_punches = [
-        hole for hole in model.hole_punches
-        if all(
-            f"{hole['id']}_p{index}" in kept_points
-            for index in range(int(hole.get("segments", 0)))
-        )
-    ]
     return model
 
 
@@ -179,8 +169,8 @@ def _inherit_folded_geometry(
     Every panel vertex and surface in ``subset_pattern`` must also occur in
     ``reference_pattern``. Coordinates are copied from ``reference_model`` so
     common panels are exactly congruent and can serve as adhesive contacts.
-    Hole contours then follow their own panels. This is useful for
-    cavity/no-cavity variants generated from one layout.
+    Holes follow their own panels. This is useful for cavity/no-cavity
+    variants generated from one layout.
     """
     if subset_pattern.unit != reference_pattern.unit:
         raise ValueError("The subset and reference patterns must use one unit.")
@@ -188,12 +178,7 @@ def _inherit_folded_geometry(
         raise ValueError("The reference model and pattern must use one unit.")
 
     subset_model = _panel_model_from_pattern(subset_pattern, include_holes)
-    holes = hole_attachments(subset_model)
-    hole_point_ids = cut_point_ids(subset_model)
-    panel_point_ids = [
-        point_id for point_id in subset_model.points
-        if point_id not in hole_point_ids
-    ]
+    panel_point_ids = list(subset_model.points)
     reference_ids = list(reference_pattern.points)
     distances, nearest = cKDTree(
         [(point.x, point.y) for point in reference_pattern.points.values()]
@@ -231,7 +216,6 @@ def _inherit_folded_geometry(
                 f"{surface_id!r}."
             )
 
-    place_holes(subset_model, holes)
     return subset_model
 
 
@@ -547,11 +531,11 @@ def stack_mixed_layers(
                     for point_id in model._surface_vertices(surface_id)
                 ],
             }
-            if surface_id in model.surface_holes:
-                assembly.surface_holes[stacked_surface_id] = [
-                    [point_ids[point_id] for point_id in loop]
-                    for loop in model.surface_holes[surface_id]
-                ]
+            # A hole is placed in its panel's own frame, which an odd
+            # layer's reflection carries along with the panel.
+            holes = model._surface_holes(surface_id)
+            if holes:
+                assembly.surfaces[stacked_surface_id]["holes"] = holes
 
     layer_triangles = [triangles_by_model[id(model)] for model in models]
     interfaces = [
