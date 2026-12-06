@@ -771,7 +771,7 @@ class Cadder(CadVisualizationMixin):
         constraints under these IDs are kept as they are. ``line_ids`` limits
         the creases; naming a line that is not such a crease raises ValueError.
         """
-        creases = self._crease_lines()
+        creases = self._hinge_lines(("valley", "mountain"))
         if line_ids is None:
             selected = list(creases)
         else:
@@ -802,30 +802,64 @@ class Cadder(CadVisualizationMixin):
             result[lid] = cid
         return result
 
-    def _crease_lines(self) -> Dict[str, tuple]:
-        """The creases: {line ID: (start, end, kind, [its two panels])}."""
+    def add_rigid_line_constraints(
+        self,
+        line_ids: Optional[Iterable[str]] = None,
+    ) -> Dict[str, str]:
+        """Keep each rigid line between two panels from folding.
+
+        Return {line ID: constraint ID}. A rigid line shared by exactly two
+        panels gets the constraint ``rigid_<line ID>``, which holds the angle
+        between those panels at the angle they have now: flat, 180 degrees,
+        in a flat pattern. Unlike crease constraints, these may be added to
+        a folded model. Existing constraints under these IDs are kept as
+        they are. ``line_ids`` limits the lines; naming a line that is not a
+        rigid line between two panels raises ValueError.
+        """
+        rigid = self._hinge_lines(("rigid",))
+        selected = list(rigid) if line_ids is None else list(dict.fromkeys(line_ids))
+        unknown = [lid for lid in selected if lid not in rigid]
+        if unknown:
+            raise ValueError(f"These lines are not rigid lines between two panels: {unknown}.")
+        result = {}
+        for lid in selected:
+            cid = f"rigid_{lid}"
+            if cid not in self.constraints:
+                start, end, _, (first, second) = rigid[lid]
+                self.add_dihedral_signed_increment_constraint(
+                    start, end,
+                    self._far_vertex(first, start, end), self._far_vertex(second, start, end),
+                    target_increment=0.0, unit="rad", constraint_id=cid, crease_kind="rigid",
+                )
+            result[lid] = cid
+        return result
+
+    def _hinge_lines(self, kinds) -> Dict[str, tuple]:
+        """Lines of ``kinds`` shared by exactly two panels.
+
+        Return {line ID: (start, end, kind, [its two panels])}.
+        """
         panels_of_edge: dict[frozenset, list[str]] = {}
         for sid in self.surfaces:
             vertices = self._surface_vertices(sid)
             for index, pid in enumerate(vertices):
                 edge = frozenset((pid, vertices[(index + 1) % len(vertices)]))
                 panels_of_edge.setdefault(edge, []).append(sid)
-        creases = {}
+        hinges = {}
         for lid in self.lines:
             start, end, kind = self._line_info(lid)
             panels = panels_of_edge.get(frozenset((start, end)), [])
-            if kind in ("valley", "mountain") and len(panels) == 2:
-                creases[lid] = start, end, kind, panels
-        return creases
+            if kind in kinds and len(panels) == 2:
+                hinges[lid] = start, end, kind, panels
+        return hinges
 
     def _far_vertex(self, surface_id: str, start: str, end: str) -> str:
         """The vertex of a panel farthest from the line through one of its edges."""
-        a, b = self.point_array(start)[:2], self.point_array(end)[:2]
+        a, b = self.point_array(start), self.point_array(end)
         direction = (b - a) / np.linalg.norm(b - a)
 
         def distance(pid):
-            offset = self.point_array(pid)[:2] - a
-            return abs(direction[0] * offset[1] - direction[1] * offset[0])
+            return float(np.linalg.norm(np.cross(direction, self.point_array(pid) - a)))
 
         return max(
             (pid for pid in self._surface_vertices(surface_id) if pid not in (start, end)),

@@ -213,15 +213,11 @@ def _next_auto_number(prefix: str, ids) -> int:
     return max(numbers, default=-1) + 1
 
 
-# Kinds of the lines between two panels; a side line is the edge of one panel.
-_INTERIOR_KINDS = frozenset({"valley", "mountain", "rigid"})
-
-
-def _kind_mismatch(first: str, second: str) -> str:
-    """The error label for two line kinds that cannot share a stretch."""
-    if {first, second} == {"valley", "mountain"}:
-        return "Mountain/valley mismatch"
-    return "Line kind mismatch"
+# Which kind a stretch keeps when lines of two kinds are drawn along it: the
+# higher one. A side line is the edge of one panel, so the lines between two
+# panels replace it, and a rigid line only marks the sheet, so a crease drawn
+# along it folds there. A valley and a mountain line cannot share a stretch.
+_KIND_RANK = {"construction": 0, "side": 1, "rigid": 2, "valley": 3, "mountain": 3}
 
 
 def _line_entry(line_id, a, b, tol: float) -> tuple:
@@ -674,22 +670,21 @@ class TwoDDrawer:
         """
         Decide the kind of a line drawn again along the same stretch.
 
-        Construction lines yield to every other kind. A side line is the edge
-        of one panel, so a crease or rigid line drawn along it, as where a
-        neighboring panel is attached, replaces it, and a side line drawn
-        along one of those leaves it. Two different kinds of the lines
-        between panels, a valley and a mountain or a crease and a rigid
-        line, are an error.
+        The higher kind stays, whichever is drawn first, in the order
+        construction, side, rigid, crease (valley or mountain). A side line
+        is the edge of one panel, so a line between two panels drawn along
+        it, as where a neighboring panel is attached, replaces it. A rigid
+        line only marks the sheet, so a crease drawn along it folds there.
+        A valley and a mountain line are an error.
         """
-        if existing_kind == new_kind or new_kind == "construction":
+        if existing_kind == new_kind:
             return existing_kind
-        if existing_kind in ("construction", "side"):
-            return new_kind
-        if new_kind == "side":
-            return existing_kind
+        existing_rank, new_rank = _KIND_RANK[existing_kind], _KIND_RANK[new_kind]
+        if existing_rank != new_rank:
+            return existing_kind if existing_rank > new_rank else new_kind
         raise ValueError(
-            f"{_kind_mismatch(existing_kind, new_kind)}: line '{line_id}' is "
-            f"{existing_kind}, but the new line with the same endpoints is {new_kind}."
+            f"Mountain/valley mismatch: line '{line_id}' is {existing_kind}, but "
+            f"the new line with the same endpoints is {new_kind}."
         )
 
     # ------------------------------------------------------------
@@ -865,13 +860,14 @@ class TwoDDrawer:
         A line along the stretch of an existing line, even between other
         point IDs, is the same line: it merges, and that line's ID is
         returned. Their kinds combine, and every line along the stretch takes
-        the combined kind: a side line is the edge of one panel, so a crease
-        or rigid line replaces it, and construction lines yield to every
-        other kind. A valley and a mountain line that share any stretch raise
-        ValueError (mountain/valley mismatch), as do a crease and a rigid
-        line (line kind mismatch). Other lines that share only part of their
-        length raise ValueError (length mismatch); construction lines may
-        overlap anything. After an error the pattern is unchanged.
+        the combined kind, the higher one in the order construction, side,
+        rigid, crease, whichever was drawn first: a side line is the edge of
+        one panel, so the lines between panels replace it, and a rigid line
+        only marks the sheet, so a crease drawn along it folds there. A
+        valley and a mountain line that share any stretch raise ValueError
+        (mountain/valley mismatch). Other lines that share only part of
+        their length raise ValueError (length mismatch); construction lines
+        may overlap anything. After an error the pattern is unchanged.
 
         Args:
             start: start point ID.
@@ -984,8 +980,8 @@ class TwoDDrawer:
         other way, leaving out construction lines. A line along the same
         stretch is the same line, and the two kinds combine as for equal
         endpoints. Lines that share only part of their length are a length
-        mismatch, or a kind mismatch if their kinds could not share a
-        stretch at all. ``skip`` is the line taking this kind. Return the new
+        mismatch, or a mountain/valley mismatch for a valley and a mountain
+        line. ``skip`` is the line taking this kind. Return the new
         line's ``_line_entry`` and the lines along the same stretch, in the
         order they were added.
         """
@@ -1024,9 +1020,9 @@ class TwoDDrawer:
             if max(new_length, old_length) - shared <= pair_tol:
                 self._resolve_overlapped_line_kind(line.kind, kind, lid)
                 same.append(lid)
-            elif line.kind != kind and {line.kind, kind} <= _INTERIOR_KINDS:
+            elif {line.kind, kind} == {"valley", "mountain"}:
                 raise ValueError(
-                    f"{_kind_mismatch(kind, line.kind)}: the new {kind} line "
+                    f"Mountain/valley mismatch: the new {kind} line "
                     f"{start}-{end} overlaps {line.kind} line '{lid}'."
                 )
             elif partial is None:

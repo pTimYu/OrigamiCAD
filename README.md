@@ -232,12 +232,14 @@ Repeated lines and panels merge as well.
 Lines that overlap are compared, except construction lines, which may
 overlap anything. A line drawn again along the same stretch merges into the
 existing line, even between other point IDs, and every line along that
-stretch takes the combined kind. Equal kinds stay; a side line,
-the edge of one panel, gives way to a crease or rigid line drawn along it, as
-where two panels meet. Two different kinds of line between panels raise
-`ValueError`: a valley and a mountain line ("Mountain/valley mismatch"), or a
-crease and a rigid line ("Line kind mismatch"). Lines that share only part
-of their length raise `ValueError` as well ("Length mismatch"). Lines that
+stretch takes the combined kind: the higher one in the order construction,
+side, rigid, crease, whichever was drawn first. A side line, the edge of one
+panel, gives way to a line between panels, as where two panels meet. A rigid
+line only marks the sheet, so it gives way to a crease: in a tessellation
+where one cell's rigid line falls on another cell's crease, the crease stays.
+A valley and a mountain line along one stretch raise `ValueError`
+("Mountain/valley mismatch"), and lines that share only part of their length
+raise `ValueError` as well ("Length mismatch"). Lines that
 only meet at a point or cross are fine. A drawing call that raises leaves the
 pattern as it was; `add_surface(..., auto_boundary=True)` with a refused edge,
 for example, adds neither the panel nor any of its edges.
@@ -319,8 +321,10 @@ retargets are copied, which takes about 0.3 % of the time of the fold itself.
 is a valley or mountain line shared by two panels, and its dihedral angle is
 the angle between those two panels, 180 degrees when flat. Panels are rigid,
 one panel (`fixed_panel`, by default the first) stays in place, and every
-driven crease holds its angle, folding to the side its label gives. Nothing
-else is prescribed: panel heights follow from the angles.
+driven crease holds its angle, folding to the side its label gives. A rigid
+line between two panels does not fold: it keeps the angle it has, flat in a
+flat pattern. Nothing else is prescribed: panel heights follow from the
+angles.
 
 ```python
 from origamicad import Cadder, fold_creases
@@ -348,7 +352,9 @@ which keeps its crease constraints; other folded models, such as one loaded
 from a 3D JSON file, raise `ValueError`. For the hexagon patterns
 `fold_creases(model, 135.0)` gives the same shape as `fold(model, 135.0)`,
 without the panel-height constraints. `model.add_crease_constraints()` adds
-the crease constraints alone, for use with `model.solve()`.
+the crease constraints alone, for use with `model.solve()`, and
+`model.add_rigid_line_constraints()` the constraints that keep rigid lines
+from folding.
 
 ### Hybrid solver
 
@@ -824,9 +830,10 @@ from the flat pattern and reaches 120 degrees.
 `add_line` in 0.2 compared a new line only with a line between the same two
 points; there it kept the first of a side and a rigid line and let a crease
 replace a rigid line. 0.3 compares every overlap except those of construction
-lines. A rigid line now replaces a side line in either order, a crease and a
-rigid line along one stretch raise `ValueError`, and so do lines that share
-only part of their length. A drawing that relied on such lines now raises.
+lines, and the higher kind wins whichever is drawn first: a rigid line now
+replaces a side line in either order, and a crease still replaces a rigid
+line. Lines that share only part of their length raise `ValueError`, so a
+drawing that relied on them now raises.
 
 ## Development
 

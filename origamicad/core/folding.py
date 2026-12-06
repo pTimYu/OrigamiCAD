@@ -147,10 +147,12 @@ def fold_creases(
     ``dihedral`` is one angle for every crease, or a mapping from line IDs to
     angles; creases left out of the mapping turn freely, and their
     mountain/valley labels are then not enforced. The label of a driven
-    crease sets the side it folds to. Panels are rigid and ``fixed_panel``
-    (by default the first panel) stays in place; nothing else is prescribed,
-    so panel heights follow from the angles. The model's other constraints
-    are kept and enforced as well.
+    crease sets the side it folds to. A rigid line between two panels does
+    not fold: it keeps the angle it has, flat in a flat pattern (see
+    :meth:`Cadder.add_rigid_line_constraints`). Panels are rigid and
+    ``fixed_panel`` (by default the first panel) stays in place; nothing
+    else is prescribed, so panel heights follow from the angles. The
+    model's other constraints are kept and enforced as well.
 
     ``model`` is not changed. ``result.model`` is a new, folded model that
     shares unchanged topology with ``model``; ``result.creases`` maps each
@@ -205,16 +207,18 @@ def fold_creases(
         creases = model.add_crease_constraints(line_ids)
         if not creases:
             raise ValueError("The model has no creases between two panels.")
+        held = model.add_rigid_line_constraints()
         driven = list(creases.values())
-        driven_ids = set(driven)
-        for lid in model._crease_lines():
-            # A crease constraint made earlier but not driven now: the crease
-            # turns freely. Other constraints are the caller's and stay.
-            cid = f"crease_{lid}"
-            constraint = model.constraints.get(cid)
-            if (cid not in driven_ids and constraint is not None
-                    and constraint.kind == "dihedral_signed_increment"):
-                del model.constraints[cid]
+        kept = set(driven) | set(held.values())
+        for lid in model.lines:
+            # A constraint made earlier for a crease not driven now, or for a
+            # line that is no longer a rigid line between two panels: the
+            # line turns freely. Other constraints are the caller's and stay.
+            for cid in (f"crease_{lid}", f"rigid_{lid}"):
+                constraint = model.constraints.get(cid)
+                if (cid not in kept and constraint is not None
+                        and constraint.kind == "dihedral_signed_increment"):
+                    del model.constraints[cid]
         _set_frame(model, fixed_panel or next(iter(model.surfaces)))
 
         signs = np.array([model.constraints[cid].data["sign"] for cid in driven], dtype=float)
