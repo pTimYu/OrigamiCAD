@@ -7,12 +7,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING
 
 from shapely.geometry import LineString, MultiPolygon, Polygon
 from shapely.ops import polygonize, unary_union
 
 from .._validation import finite, integer
+from ..core.two_d_drawer import TwoDDrawer
 from ._shared_cuts import chain_segments, merge_shared_cuts, remove_gaps
 from ._sheet_packing import pack_sheet
 from ._units import mm_per_unit
@@ -29,9 +29,6 @@ from .dxf_export import (
     _new_document,
     _parse_crease_style,
 )
-
-if TYPE_CHECKING:
-    from ..core.two_d_drawer import TwoDDrawer
 
 
 _DEFAULT_ROTATIONS = (0.0, 90.0, 180.0, 270.0)
@@ -386,7 +383,10 @@ def _prepare_pattern(request: SheetPattern) -> _PatternGeometry:
     if quantity is not None:
         quantity = integer(f"quantity for {request.name!r}", quantity, minimum=0)
     metadata = request.pattern
-    if not isinstance(metadata, dict):
+    if isinstance(metadata, TwoDDrawer):
+        # The geometry alone: attrs need not be JSON data to be cut.
+        metadata = metadata._data(attrs=False)
+    elif not isinstance(metadata, dict):
         metadata = metadata.to_dict()
     scale = mm_per_unit(metadata.get("metadata", {}).get("unit", "mm"))
     points = {}

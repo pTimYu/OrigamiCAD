@@ -34,7 +34,7 @@ from .closure import close_open_pattern
 from .compact_fold import CargoRectangle, cargo_rectangle, most_compact_fold
 from .kinematics import dihedral_constraint_id, fold
 from .layout import hex_loops
-from .metadata import _hex_units, iter_local_creases
+from .metadata import _hex_units, checked_hex_plan, iter_local_creases
 from .snap_lines import fold_with_snapped_panels
 from .stacking import stack_layers
 
@@ -181,6 +181,7 @@ def cavity_panel_ids(pattern) -> set[str]:
     single unit chain. Patterns without one, such as complete loop patterns,
     return an empty set.
     """
+    checked_hex_plan(pattern)
     xy = {pid: (point.x, point.y) for pid, point in pattern.points.items()}
     void_points = [set(unit["mid"]) for unit in _hex_units(pattern) if len(unit["mid"]) == 6]
     cavity_edges = set()
@@ -496,6 +497,7 @@ def simulate_insertion(
                 "The insertion model must contain hex-unit metadata. Build it "
                 "with a hexagon layout function before calling simulate_insertion()."
             )
+        checked_hex_plan(model)
         heights = [point.z for point in model.points.values()]
         if max(heights) - min(heights) > geometry_tolerance:
             raise ValueError("The insertion model must be the flat, unfolded pattern.")
@@ -936,19 +938,17 @@ def print_insertion_report(result: InsertionSimulationResult) -> None:
             )
 
 
-def _finish_figure(figure, save_path, show: bool, dpi: int) -> Path | None:
+def _finish_figure(figure, axis, save_path, show: bool, dpi: int):
+    """Save and show a figure as ``TwoDDrawer.draw`` does; return ``(fig, ax)``."""
     import matplotlib.pyplot as plt
 
-    resolved_path = None
     if save_path is not None:
-        resolved_path = Path(save_path).expanduser().resolve()
-        resolved_path.parent.mkdir(parents=True, exist_ok=True)
-        figure.savefig(resolved_path, dpi=dpi, bbox_inches="tight")
+        save_path = Path(save_path).expanduser()
+        save_path.parent.mkdir(parents=True, exist_ok=True)
+        figure.savefig(save_path, dpi=dpi, bbox_inches="tight")
     if show:
         plt.show()
-    else:
-        plt.close(figure)
-    return resolved_path
+    return figure, axis
 
 
 def draw_insertion_simulation(
@@ -957,8 +957,13 @@ def draw_insertion_simulation(
     save_path: str | Path | None = None,
     show: bool = True,
     dpi: int = 240,
-) -> Path | None:
-    """Draw an orthographic top view of the selected one-layer state."""
+):
+    """Draw an orthographic top view of the selected one-layer state.
+
+    Return ``(fig, ax)`` and save the figure to ``save_path`` if given, as
+    :meth:`TwoDDrawer.draw` does. With ``show=False`` the figure stays open;
+    close it with ``plt.close(fig)``.
+    """
     # Matplotlib is imported here so that the simulation itself does not
     # load the plotting stack.
     import matplotlib.pyplot as plt
@@ -1069,7 +1074,7 @@ def draw_insertion_simulation(
         framealpha=0.96,
         fontsize=9,
     )
-    return _finish_figure(figure, save_path, show, dpi)
+    return _finish_figure(figure, axis, save_path, show, dpi)
 
 
 def draw_insertion_stack_3d(
@@ -1078,8 +1083,13 @@ def draw_insertion_stack_3d(
     save_path: str | Path | None = None,
     show: bool = True,
     dpi: int = 240,
-) -> Path | None:
-    """Draw the actual, non-exploded stacked assembly in isometric view."""
+):
+    """Draw the actual, non-exploded stacked assembly in isometric view.
+
+    Return ``(fig, ax)`` and save the figure to ``save_path`` if given, as
+    :meth:`TwoDDrawer.draw` does. With ``show=False`` the figure stays open;
+    close it with ``plt.close(fig)``.
+    """
     import matplotlib.pyplot as plt
     from matplotlib.patches import Patch
     from mpl_toolkits.mplot3d.art3d import Poly3DCollection
@@ -1134,4 +1144,4 @@ def draw_insertion_stack_3d(
         framealpha=0.94,
         fontsize=9,
     )
-    return _finish_figure(figure, save_path, show, dpi)
+    return _finish_figure(figure, axis, save_path, show, dpi)

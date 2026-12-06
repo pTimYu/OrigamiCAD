@@ -16,7 +16,7 @@ import numpy as np
 
 from ...core.two_d_drawer import TwoDDrawer
 from .layout import _building, _draw_unit_cell
-from .metadata import _hex_units, normalize_hex_creases
+from .metadata import _hex_units, checked_hex_plan, normalize_hex_creases
 
 _NEIGHBORS = ((1, 0), (-1, 0), (0, 1), (0, -1), (1, -1), (-1, 1))
 
@@ -38,9 +38,16 @@ class ClosedPattern(NamedTuple):
 
 def _lattice(pattern):
     """Return the lattice frame and each complete unit's integer cell."""
-    units = [unit for unit in _hex_units(pattern) if len(unit["mid"]) == 6]
+    checked_hex_plan(pattern)
+    units = [unit for unit in _hex_units(pattern) if len(unit.get("mid", [])) == 6]
     if len(units) != len(_hex_units(pattern)) or not units:
         raise ValueError("Half-turn closure needs a pattern of complete unit chains.")
+    for unit in units:
+        missing = [pid for pid in unit["mid"] if pid not in pattern.points]
+        if missing:
+            raise ValueError(
+                f"Hex unit {unit['count']} lists missing points in 'mid': {missing}."
+            )
 
     def xy(point_id):
         point = pattern.points[point_id]
@@ -140,7 +147,11 @@ def close_open_pattern(pattern) -> Optional[ClosedPattern]:
     center = find_half_turn_center(cells)
     if center is None:
         return None
-    closed = TwoDDrawer(unit=pattern.unit, point_tol=getattr(pattern, "point_tol", 1e-6))
+    closed = TwoDDrawer(
+        unit=pattern.unit,
+        point_tol=getattr(pattern, "point_tol", 1e-6),
+        rel_tol=getattr(pattern, "rel_tol", 1e-12),
+    )
     drawn = []
     added = []
     # The original cells keep their counts, so their IDs stay the same.

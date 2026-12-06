@@ -49,15 +49,17 @@ def predict_dihedral_tangent(
 ) -> TangentPrediction:
     """Predict coordinates along absolute unsigned dihedral angles in radians.
 
-    The first angle describes ``X0`` (or the model coordinates when omitted)
-    and configured targets. Each driven constraint must use
-    ``sign * (pi - theta)`` as its
-    signed-increment target. ``constraint_ids`` selects the driven signed
-    constraints; when omitted all signed-increment constraints are driven.
-    Other constraint targets remain fixed. The caller supplies a feasible
-    starting state and performs final nonlinear refinement. The first angle
-    may equal pi for an exactly flat starting state; subsequent angles must
-    remain strictly below pi.
+    ``angles_rad`` is either one sequence of angles that every driven crease
+    follows, or a two-dimensional array with one row per step and one column
+    per driven crease, in the order of ``constraint_ids`` (in model order
+    when that is omitted). The first row describes ``X0`` (or the model
+    coordinates when omitted) and configured targets. Each driven constraint
+    must use ``sign * (pi - theta)`` as its signed-increment target.
+    ``constraint_ids`` selects the driven signed constraints; when omitted
+    all signed-increment constraints are driven. Other constraint targets
+    remain fixed. The caller supplies a feasible starting state and performs
+    final nonlinear refinement. A first angle may equal pi for an exactly
+    flat crease; all later angles must remain strictly below pi.
 
     Each forward Euler step solves ``J dx = b`` using the compiled analytic
     sparse Jacobian. Driven rows have ``b = -sign * dtheta``; all other rows
@@ -88,12 +90,12 @@ def predict_dihedral_tangent(
             "angles_rad and X0 must be numeric vectors, and x_scale a scalar "
             "or one scale per coordinate."
         ) from error
-    if (angles.ndim != 1 or angles.size == 0 or not np.all(np.isfinite(angles))
-            or not 0 < angles[0] <= np.pi
+    if (angles.ndim not in (1, 2) or angles.size == 0 or not np.all(np.isfinite(angles))
+            or not np.all((0 < angles[0]) & (angles[0] <= np.pi))
             or np.any((angles[1:] <= 0) | (angles[1:] >= np.pi))):
         raise ValueError(
             "angles_rad must hold finite positive angles, starting with the "
-            "current one; only that first angle may equal pi."
+            "current ones; only those first angles may equal pi."
         )
     if linear_solver not in ("direct", "lsmr"):
         raise ValueError("linear_solver must be 'direct' or 'lsmr'.")
@@ -132,6 +134,16 @@ def predict_dihedral_tangent(
     driven = [model.constraints[key] for key in signed_ids if key in selected_ids]
     if not driven:
         raise ValueError("The model must contain signed-increment dihedral constraints.")
+    if angles.ndim == 1:
+        angles = np.repeat(angles[:, None], len(driven), axis=1)
+    elif angles.shape[1] != len(driven):
+        raise ValueError(
+            f"angles_rad has {angles.shape[1]} columns, but {len(driven)} creases are driven."
+        )
+    elif constraint_ids is not None:
+        # Columns follow constraint_ids; the driven list follows the model.
+        column = {key: index for index, key in enumerate(requested_ids)}
+        angles = angles[:, [column[key] for key in signed_ids if key in selected_ids]]
     signs = np.asarray([constraint.data["sign"] for constraint in driven], dtype=float)
     if not np.all(np.isin(signs, [-1.0, 1.0])):
         raise ValueError("Each driven dihedral sign must be -1 or +1.")

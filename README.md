@@ -18,6 +18,7 @@ exporting JSON, DXF, STL, or STEP files.
 - [Panel clearance](#panel-clearance)
 - [Snap-through insertion](#snap-through-insertion)
 - [Drawing](#drawing)
+- [Files](#files)
 - [Crease metadata](#crease-metadata)
 - [Jacobians](#jacobians)
 - [Solver internals](#solver-internals)
@@ -169,11 +170,19 @@ pattern = hex_loops(n=3, cavity_loops=1, enable_hole_punch_outer=2.5)
 ```
 
 The default `0.0` disables holes. The diameter uses the pattern's length units
-and must be no larger than `sqrt(3) * l / 2` so it fits within the panel.
+and must be smaller than `sqrt(3) * l / 2`, the diameter of the circle
+inscribed in the parallelogram, so the panel stays in one piece.
 Interior panels and panels bordering only the cavity are left unpunched.
 When using `Cadder.from_drawer(pattern)` and `fold`, hole contours move with
 their panels without adding folding degrees of freedom. The 3D preview and
 zero-thickness STEP export preserve the openings, including in stacked layers.
+
+`pattern.add_hole_punch(center, diameter, surface_id=...)` punches a panel of
+any pattern. The cut must lie inside that panel and apart from the panel's
+other holes, where it may touch them at a single point; otherwise it raises
+`ValueError` naming the problem. STEP and SAT export check the same of every
+panel's holes, so a hole changed or loaded from a file cannot produce a face
+whose hole lies outside it.
 
 ## Your own patterns
 
@@ -185,7 +194,10 @@ pieces you can use as well:
   unit cell: a hexagonal void with six triangles and six parallelograms
   around it. A cell that overlaps existing cells shares their points, lines,
   and panels. The cell is numbered after the existing ones and recorded in
-  `pattern.attrs`, so the finished pattern can be folded with `fold`.
+  `pattern.attrs`, so the finished pattern can be folded with `fold`. The
+  cell is added whole or not at all: if one of its creases conflicts with a
+  crease of the pattern, `ValueError` is raised and the pattern is left as
+  it was.
 - `hex_lattice_point(a, b, l=15, origin=(0, 0))` is the start point of the
   cell at lattice position `(a, b)`: `origin + a * u + b * v` with
   `u = (2.5 l, -sqrt(3)/2 l)` and `v = (2 l, sqrt(3) l)`.
@@ -210,16 +222,37 @@ that order, give exactly `hex_loops(n=2)`. Run
 
 Patterns that are not made of hexagon cells use the drawing methods of
 `TwoDDrawer` directly: `add_point`, `add_line`, `add_surface`, `add_triangle`,
-`add_parallelogram`, and `add_hole_punch`. Points closer than `point_tol`
-(default `1e-9`) merge into one, and repeated lines and panels merge as well.
+`add_parallelogram`, and `add_hole_punch`. Coordinates must be finite numbers.
+A point added within `point_tol + rel_tol * max(|x|, |y|)` of an existing
+point is that point (defaults `1e-9` and `1e-12`): `point_tol` is a distance
+in the pattern's unit, and the `rel_tol` part grows with the distance from the
+origin, as floating-point rounding does, so a pattern drawn far from the
+origin merges the points it computes twice just as one at the origin does.
+Repeated lines and panels merge as well.
+Lines that overlap are compared, except construction lines, which may
+overlap anything. A line drawn again along the same stretch merges into the
+existing line, even between other point IDs, and every line along that
+stretch takes the combined kind. Equal kinds stay; a side line,
+the edge of one panel, gives way to a crease or rigid line drawn along it, as
+where two panels meet. Two different kinds of line between panels raise
+`ValueError`: a valley and a mountain line ("Mountain/valley mismatch"), or a
+crease and a rigid line ("Line kind mismatch"). Lines that share only part
+of their length raise `ValueError` as well ("Length mismatch"). Lines that
+only meet at a point or cross are fine. A drawing call that raises leaves the
+pattern as it was; `add_surface(..., auto_boundary=True)` with a refused edge,
+for example, adds neither the panel nor any of its edges.
 
 Data that belongs to a pattern family goes into `pattern.attrs`, a plain
 dictionary like `pandas.DataFrame.attrs`. The core carries it unchanged
 through `Cadder.from_drawer`, `to_2d_drawer`, `copy()`, and JSON files, where
 each entry is a top-level key; the hexagon family keeps `hex_units` and
-`hex_creases` there. A new pattern family therefore needs no change to the
-core. It adds its own module with its own building blocks and, to fold, its
-own function built on the generic constraints and `model.solve()`.
+`hex_creases` there. A JSON file holds JSON data: dictionaries with string
+keys, lists, strings, numbers, booleans, and None. Tuples and NumPy arrays
+are saved as lists and NumPy scalars as numbers; other values, and
+dictionary keys that are not strings, raise `TypeError` naming the entry
+when the pattern is saved or turned into a dictionary with `to_dict()`. A new pattern family therefore needs no change to the
+core: it adds its own module with its own building blocks, and any pattern
+folds with `fold_creases` (see [Any crease pattern](#any-crease-pattern)).
 
 ## Laser-cut sheet layouts
 
@@ -279,6 +312,43 @@ with it, so treat that topology as read-only, or work on `model.copy()`, an
 independent copy. Only the coordinates and the constraints that folding
 retargets are copied, which takes about 0.3 % of the time of the fold itself.
 `fold` prints nothing unless you pass `verbose=True`.
+
+### Any crease pattern
+
+`fold_creases(model, dihedral)` folds any pattern, not only hexagons. A crease
+is a valley or mountain line shared by two panels, and its dihedral angle is
+the angle between those two panels, 180 degrees when flat. Panels are rigid,
+one panel (`fixed_panel`, by default the first) stays in place, and every
+driven crease holds its angle, folding to the side its label gives. Nothing
+else is prescribed: panel heights follow from the angles.
+
+```python
+from origamicad import Cadder, fold_creases
+
+result = fold_creases(Cadder.from_drawer(pattern), 135.0)        # every crease
+result = fold_creases(model, {"l1": 120.0, "l5": 90.0})         # chosen creases
+print(result.creases, result.report.max_abs_residual)
+```
+
+A mapping drives only the named creases; the others turn freely, and their
+labels are then not enforced. The angles must suit each other, as those of
+one rigid fold do. For a Miura-ori vertex, for example, the two collinear
+creases fold by equal and opposite amounts. Targets that cannot close
+leave a least-squares compromise, which `result.report.max_abs_residual`
+shows. With `steps=3` (the default) each crease moves linearly from its
+current angle to its target in three first-order steps before a nonlinear
+solve refines the result. Starting exactly flat is a branch point, so drive
+every crease there and let the labels choose the branch.
+
+`fold_creases` returns a `CreaseFoldResult` with `model`, `report`,
+`creases` (line ID to constraint ID), and `hybrid`, and leaves its input
+unchanged, like `fold`. Crease angles are measured from the flat state.
+Start from the flat model, or from a model that `fold_creases` returned,
+which keeps its crease constraints; other folded models, such as one loaded
+from a 3D JSON file, raise `ValueError`. For the hexagon patterns
+`fold_creases(model, 135.0)` gives the same shape as `fold(model, 135.0)`,
+without the panel-height constraints. `model.add_crease_constraints()` adds
+the crease constraints alone, for use with `model.solve()`.
 
 ### Hybrid solver
 
@@ -341,6 +411,14 @@ The second call retargets the constraints of the model it is given instead of
 adding them again, and its tangent steps start from the angle that model is
 folded to. A different `valley_z` moves the valley panels to the new height.
 Each call returns a new model, so `r150.model` stays at 150 degrees.
+
+A folded model loaded from a 3D JSON file with `Cadder.from_json` has
+no constraints, because JSON files do not keep them. `fold` adds them again
+and measures every crease from the flat pattern, where it is at 180 degrees,
+so the loaded model also folds on from the angle it was saved at. This
+relies on the triangles staying level and face up, as they do in every
+hexagon fold; a model turned upside down or mirrored raises `ValueError`.
+`fold_creases` cannot do this, because its panels need not stay level.
 
 ### Valley height
 
@@ -549,11 +627,49 @@ a load through stable equilibria and across snaps;
 
 ## Drawing
 
-`TwoDDrawer.draw()` and `Cadder.draw()` open the figure with `plt.show()` and
-return `(fig, ax)`. Pass `show=False` to keep editing the figure, or to draw
+`TwoDDrawer.draw()`, `Cadder.draw()`, `draw_insertion_simulation()`, and
+`draw_insertion_stack_3d()` work alike. Each returns `(fig, ax)`, saves the
+figure when given `save_path` (creating missing folders), and opens it with
+`plt.show()`. Pass `show=False` to keep editing the figure, or to draw
 without a display; the figure is then yours to close with `plt.close(fig)`.
 Matplotlib is imported only when something is drawn, so `import origamicad`
 does not load it.
+
+The 2D preview shows each hole punch through its own points, so the hole
+moves with them. The 3D preview scales its axes to the model, whatever its
+unit.
+
+## Files
+
+`pattern.save_json(path)` and `model.save_json(path)` save a pattern and a
+model; `TwoDDrawer.from_json(path)` and `Cadder.from_json(path)` load them.
+`from_metadata` and `from_3d_metadata` read the same data from a dictionary,
+and `to_dict()` returns it as new data that does not change with the pattern
+or model. A file names its kind in `metadata["format"]` (`"OrigamiCAD 2D"` or
+`"OrigamiCAD 3D"`), and each reader refuses the other kind instead of
+dropping or inventing heights; a 2D reader also refuses points with a height
+in files without that entry. Folded models are 3D: save them with
+`model.save_json`, load them with `Cadder.from_json`, and project them with
+`to_2d_drawer()` or `save_xy_dxf()`.
+
+The readers check the data as they read it: coordinates must be finite,
+line kinds known, and lines, panels, and holes must use existing points and
+panels. A problem raises `ValueError` naming the record. The object read owns
+its data, and its new IDs continue after the largest ones in the file. A
+model file keeps the hole-punch records of its pattern as well as the hole
+contours, so `to_2d_drawer()` returns the pattern with its holes.
+
+Saving makes the whole file before writing it, so data a file cannot hold,
+such as a coordinate that is not finite, raises and leaves an existing file
+as it was. The JSON, STL, STEP, SAT, and DXF writers all work this way.
+Saving JSON also refuses what the readers would refuse, such as a line to a
+point removed by a direct edit, so every saved file can be read back. DXF
+export raises `ValueError` for an unknown line kind, so a misspelled crease
+is never cut as a side line.
+
+`unit` is checked when a pattern or model is made and kept as its
+abbreviation: `TwoDDrawer(unit="millimeter").unit` is `"mm"`, and
+`TwoDDrawer(unit="furlong")` raises `ValueError`.
 
 ## Crease metadata
 
@@ -575,8 +691,8 @@ for unit in pattern.attrs["hex_units"]:
 
 The iterator returns snapshots; edit physical definitions through
 `pattern.attrs["hex_creases"]`. JSON export includes the registry and local
-references. Older files with inline crease records still load; the hexagon
-functions convert them the first time they use them. Projection and model
+references. Older files with inline crease records still load and work; the
+hexagon functions read crease records in either form. Projection and model
 conversion preserve the registry and unit memberships. Custom code that read `unit["local_creases"]` directly for physical
 fields should use `iter_local_creases` instead.
 
@@ -593,9 +709,14 @@ hole-boundary, and insertion operations.
 
 Mountain/valley classifications come from the 2D builder's `triangle_kinds`
 and physical crease metadata. The pattern functions validate these records
-when they build a pattern, and the first fold of a model validates them again
-and prepares an ordered constraint plan; a model loaded from a file is
-therefore checked when it is first folded. Kinematics and initialization read the stored
+when they build a pattern. Every function that reads them later validates
+them first: `fold`, the stacking and snap-line functions,
+`most_compact_fold`, `cargo_rectangle`, `cavity_panel_ids`, and
+`simulate_insertion`. Wrong labels, for example in an edited JSON file, then
+raise `ValueError` naming the triangle or crease, rather than showing up as a
+geometric error such as panels at different heights. The check leaves the
+caller's pattern or model unchanged, and its result is cached until the
+metadata or topology changes. Kinematics and initialization read the stored
 labels directly; they do not rediscover them by searching the drawing's lines.
 Missing or conflicting triangle labels require correcting/rebuilding the 2D
 metadata. Older inline crease records with triangle labels remain supported.
@@ -675,10 +796,37 @@ doing something else.
 | `pattern.summary()` | `num_points`, `num_lines`, `num_surfaces`, ... |
 | `pattern.hex_units`, `pattern.hex_creases` | `pattern.attrs["hex_units"]`, `pattern.attrs["hex_creases"]` |
 | `solve_kinematics(...)` printed a line | `fold(..., verbose=True)` |
+| `pattern.draw(save_fig=True, save_path=p)` | `pattern.draw(save_path=p)` |
+| `path = draw_insertion_simulation(r, save_path=p)` | `fig, ax = draw_insertion_simulation(r, save_path=p)` |
 
 `get_coordinate_vector()` returned a copy; `coordinate_vector` is the model's
 own storage, so add `.copy()` where code keeps the old values. JSON files
-from 0.2 load unchanged.
+from 0.2 load unchanged, unless they hold a problem the 0.2 readers let
+through, such as an unknown line kind or a hole of a missing panel; that now
+raises `ValueError` naming it. 2D files gain the `format`, `dimension`, and
+`rel_tol` entries in their metadata, and 3D files a `hole_punches` entry.
+
+The drawing arguments after `figsize` (and `view`) are keyword-only, and
+`draw_insertion_simulation` and `draw_insertion_stack_3d` keep the figure
+open with `show=False`, like the other drawing functions, instead of closing
+it.
+
+0.2 accepted coordinates that were not finite, hole punches outside their
+panel, packaging holes as wide as their parallelogram's inscribed circle,
+which cut the panel in two, and any unit until a file was exported. 0.3
+raises `ValueError` for them as soon as they are given.
+
+0.2 measured the creases of a folded model loaded from a 3D JSON file from
+the angle it was loaded at: folding a model saved at 135 degrees to 120
+degrees ended at 75 degrees and still reported success. 0.3 measures them
+from the flat pattern and reaches 120 degrees.
+
+`add_line` in 0.2 compared a new line only with a line between the same two
+points; there it kept the first of a side and a rigid line and let a crease
+replace a rigid line. 0.3 compares every overlap except those of construction
+lines. A rigid line now replaces a side line in either order, a crease and a
+rigid line along one stretch raise `ValueError`, and so do lines that share
+only part of their length. A drawing that relied on such lines now raises.
 
 ## Development
 
@@ -689,6 +837,8 @@ The reusable core is kept separate from pattern-specific code:
 ```text
 origamicad/
   _validation.py        # argument checks shared by builders, solvers, exporters
+  _units.py             # supported length units
+  _json.py              # JSON data and files for the 2D and 3D formats
   core/                 # generic 2D/3D models and constraint solver
     two_d_drawer.py     # TwoDDrawer: 2D points, lines, surfaces, attrs, preview
     cadder.py           # Cadder: 3D coordinate array, constraints, nonlinear solve
@@ -699,6 +849,7 @@ origamicad/
     _evaluation.py      # solve-scoped constraint batches and sparse assembly
     _direct.py          # trust-region solver with sparse direct linear solves
     _tangent.py         # first-order dihedral prediction for hybrid solves
+    folding.py          # fold_creases(): fold any pattern by its crease angles
     clearance.py        # gaps and intersections between folded panels
     mechanics.py        # elastic energy, load potentials, hard constraints
     equilibrium.py      # stable equilibria, snaps, and load ramps

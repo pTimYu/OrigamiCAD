@@ -3,7 +3,6 @@ from __future__ import annotations
 import math
 from collections import Counter
 from contextlib import contextmanager
-from functools import wraps
 
 import numpy as np
 
@@ -26,8 +25,12 @@ from .metadata import (
 
 @contextmanager
 def _building(pattern: TwoDDrawer):
-    """Index one append-only layout operation; nested operations reuse it."""
-    with indexed_creases(pattern):
+    """Index one append-only layout operation; nested operations reuse it.
+
+    The operation is all or nothing: if it raises, the pattern is left as it
+    was before.
+    """
+    with pattern._all_or_nothing(), indexed_creases(pattern):
         # Subclasses may override builders to mutate existing topology.
         if type(pattern) is not TwoDDrawer:
             yield
@@ -36,12 +39,13 @@ def _building(pattern: TwoDDrawer):
             yield
 
 
-def _indexed_layout(function):
-    @wraps(function)
-    def draw(pattern: TwoDDrawer, *args, **kwargs):
-        with _building(pattern):
-            return function(pattern, *args, **kwargs)
-    return draw
+def _coordinate(name: str, value) -> Coordinate:
+    """Return ``value`` as a pair of finite floats."""
+    try:
+        x, y = value
+    except (TypeError, ValueError):
+        raise ValueError(f"{name} must be a pair (x, y); got {value!r}.") from None
+    return finite(f"{name} x", x), finite(f"{name} y", y)
 
 
 def _unit_coordinates(
@@ -183,12 +187,13 @@ def hex_lattice_point(
     :func:`hex_rectangle` place their unit cells on this lattice too. Pass
     the result to :func:`add_hex_unit_cell`.
     """
+    l = finite("l", l, positive=True)
+    a, b = finite("a", a), finite("b", b)
+    x0, y0 = _coordinate("origin", origin)
     h = float(l * np.sqrt(3) / 2)
-    x0, y0 = origin
     return (float(x0 + 2.5 * l * a + 2.0 * l * b), float(y0 - h * a + 2.0 * h * b))
 
 
-@_indexed_layout
 def add_hex_unit_cell(
     pattern: TwoDDrawer,
     start_point: Coordinate = (0.0, 0.0),
@@ -206,12 +211,18 @@ def add_hex_unit_cell(
     The cell is numbered after the existing ones and recorded, with its
     creases, in ``pattern.attrs``, so a pattern built from these cells can
     be folded with :func:`fold`. Return the cell's metadata.
+
+    The cell is added whole or not at all: if it cannot be added, for
+    example because one of its creases conflicts with a crease of the
+    pattern, the error is raised with the pattern left as it was.
     """
-    finite("l", l, positive=True)
-    units = pattern.attrs.setdefault("hex_units", [])
-    count = 1 + max((int(unit["count"]) for unit in units), default=-1)
-    unit = _draw_unit_cell(pattern, start_point, l, count, reverse)
-    units.append(unit)
+    l = finite("l", l, positive=True)
+    start_point = _coordinate("start_point", start_point)
+    with _building(pattern):
+        units = pattern.attrs.setdefault("hex_units", [])
+        count = 1 + max((int(unit["count"]) for unit in units), default=-1)
+        unit = _draw_unit_cell(pattern, start_point, l, count, reverse)
+        units.append(unit)
     return unit
 
 
@@ -239,10 +250,12 @@ def _validate_hole_punch_diameter(
 ) -> float:
     value = finite(name, diameter, nonnegative=True)
     maximum = float(l * np.sqrt(3) / 2)
-    if value > maximum:
+    if value >= maximum:
+        # A hole as wide as the inscribed circle touches two opposite sides
+        # and cuts the panel in two.
         raise ValueError(
-            f"{name} must not exceed the side parallelogram's inscribed "
-            f"circle diameter ({maximum:g})."
+            f"{name} must be smaller than the side parallelogram's inscribed "
+            f"circle diameter ({maximum:g}), so the panel stays in one piece."
         )
     return value
 
@@ -321,9 +334,10 @@ def _rotate_packaging_to_horizon(
     sine = math.sin(angle)
     center_x, center_y = cavity_center
 
-    # The append-only layout index describes the coordinates before rotation.
+    # The append-only layout indexes describe the coordinates before rotation.
     # Later lookups in an enclosing layout context must see the moved points.
     pattern._point_index = None
+    pattern._line_grid = None
     for point in pattern.points.values():
         relative_x = point.x - center_x
         relative_y = point.y - center_y
@@ -380,8 +394,8 @@ def hex_rectangle(
     is the length unit of ``l``.
     """
 
-    if l <= 0:
-        raise ValueError("l must be positive.")
+    l = finite("l", l, positive=True)
+    start_point = _coordinate("start_point", start_point)
 
     outer_hole_diameter = _validate_hole_punch_diameter(
         "enable_hole_punch_outer",
@@ -577,7 +591,7 @@ def hex_loops(
     Set ``enable_hole_punch_outer`` to a positive diameter to add a centered
     circular cut to each outer-boundary parallelogram. Zero disables holes.
     Interior and cavity-only panels are never punched. The diameter uses the
-    pattern's length units and must not exceed ``sqrt(3) * l / 2``.
+    pattern's length units and must be smaller than ``sqrt(3) * l / 2``.
 
     Set ``reverse=True`` to exchange all mountain and valley crease labels.
     The line geometry and the local kinematic metadata are reversed together.
@@ -591,7 +605,8 @@ def hex_loops(
     cavity_loops = integer("cavity_loops", cavity_loops, minimum=0)
     if cavity_loops >= n:
         raise ValueError("cavity_loops must be an integer with 0 <= cavity_loops < n.")
-    finite("l", l, positive=True)
+    l = finite("l", l, positive=True)
+    start_point = _coordinate("start_point", start_point)
     outer_hole_diameter = _validate_hole_punch_diameter(
         "enable_hole_punch_outer", enable_hole_punch_outer, l,
     )

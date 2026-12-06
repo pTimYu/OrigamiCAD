@@ -1,12 +1,16 @@
 from __future__ import annotations
 
+from collections.abc import Mapping
 from contextlib import contextmanager
 import copy
 from dataclasses import dataclass
-import json
 import math
+from pathlib import Path
+import re
 from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple
 
+from .._json import json_ready, read_json, write_json
+from .._units import length_unit
 from .._validation import finite, integer
 
 if TYPE_CHECKING:
@@ -22,6 +26,10 @@ LineKind = Literal["valley", "mountain", "side", "rigid", "construction"]
 PATTERN_JSON_KEYS = frozenset({
     "metadata", "points", "lines", "surfaces", "hole_punches", "surface_holes",
 })
+
+# The "format" entries of the 2D and 3D JSON files' metadata.
+PATTERN_FORMAT = "OrigamiCAD 2D"
+MODEL_FORMAT = "OrigamiCAD 3D"
 
 # Matplotlib style of every line kind, and the legend labels in legend order.
 LINE_STYLES = {
@@ -61,6 +69,247 @@ def add_line_legend(ax, kinds) -> None:
         ax.legend(handles=handles, loc="best")
 
 
+# Checks of the records read from 2D and 3D JSON data. They raise ValueError
+# naming the record, so a damaged file fails when it is loaded rather than
+# later, in a drawing, fold, or export.
+
+def _loaded_info(metadata) -> Mapping:
+    """The ``metadata`` entry of loaded JSON data."""
+    if not isinstance(metadata, Mapping):
+        raise ValueError("The data must be a JSON object (a dict).")
+    info = metadata.get("metadata", {})
+    if not isinstance(info, Mapping):
+        raise ValueError("The 'metadata' entry must be a JSON object.")
+    return info
+
+
+def _loaded_table(metadata: Mapping, key: str) -> Mapping:
+    table = metadata.get(key, {})
+    if not isinstance(table, Mapping):
+        raise ValueError(f"The '{key}' entry must be a JSON object.")
+    return table
+
+
+def _loaded_coordinates(point_id, coords, size: int) -> list[float]:
+    """A point's ``size`` finite coordinates."""
+    if isinstance(coords, (str, bytes)) or not hasattr(coords, "__len__") or len(coords) != size:
+        raise ValueError(f"Point '{point_id}' must be a list of {size} coordinates.")
+    return [finite(f"Point '{point_id}' coordinate", value) for value in coords]
+
+
+def _loaded_line(line_id, line, points) -> Tuple[str, str, str]:
+    """A loaded line's start, end, and kind; a line without a kind is a side."""
+    if not isinstance(line, Mapping) or "start" not in line or "end" not in line:
+        raise ValueError(f"Line '{line_id}' needs a start and an end point.")
+    start, end, kind = line["start"], line["end"], line.get("kind", "side")
+    if not isinstance(kind, str) or kind not in LINE_STYLES:
+        raise ValueError(
+            f"Line '{line_id}' has the unknown kind {kind!r}. "
+            f"Allowed: {', '.join(LINE_STYLES)}."
+        )
+    for point_id in (start, end):
+        if not isinstance(point_id, str) or point_id not in points:
+            raise ValueError(f"Line '{line_id}' uses the missing point {point_id!r}.")
+    if start == end:
+        raise ValueError(f"Line '{line_id}' starts and ends at point '{start}'.")
+    return start, end, kind
+
+
+def _loaded_vertices(surface_id, surface, points) -> List[str]:
+    """A loaded surface's vertex IDs: at least 3 distinct existing points."""
+    vertices = surface.get("vertices") if isinstance(surface, Mapping) else None
+    if not isinstance(vertices, list) or not all(isinstance(pid, str) for pid in vertices):
+        raise ValueError(f"Surface '{surface_id}' needs a list of vertex point IDs.")
+    if len(vertices) < 3 or len(set(vertices)) != len(vertices):
+        raise ValueError(f"Surface '{surface_id}' needs at least 3 distinct vertices.")
+    for point_id in vertices:
+        if point_id not in points:
+            raise ValueError(f"Surface '{surface_id}' uses the missing point '{point_id}'.")
+    return list(vertices)
+
+
+def _loaded_surface_holes(holes, surfaces, points) -> dict:
+    """Loaded hole loops: lists of 3 or more existing points per surface."""
+    if not isinstance(holes, Mapping):
+        raise ValueError("The 'surface_holes' entry must be a JSON object.")
+    loaded = {}
+    for surface_id, loops in holes.items():
+        if surface_id not in surfaces:
+            raise ValueError(f"Holes are recorded for the missing surface {surface_id!r}.")
+        if not isinstance(loops, list):
+            raise ValueError(f"The holes of surface '{surface_id}' must be a list of loops.")
+        loaded[surface_id] = []
+        for loop in loops:
+            if (
+                not isinstance(loop, list) or len(loop) < 3
+                or not all(isinstance(pid, str) and pid in points for pid in loop)
+            ):
+                raise ValueError(
+                    f"A hole of surface '{surface_id}' needs a loop of at least 3 "
+                    "existing points."
+                )
+            loaded[surface_id].append(list(loop))
+    return loaded
+
+
+def _is_number(value) -> bool:
+    return isinstance(value, (int, float)) and not isinstance(value, bool)
+
+
+def _loaded_hole_records(records) -> list[dict]:
+    """Copies of loaded hole-punch records.
+
+    Each record has a string ``id``, a ``center`` of two finite numbers, a
+    positive finite ``diameter``, and, if it has ``segments``, an integer
+    of at least 3.
+    """
+    if not isinstance(records, list):
+        raise ValueError("The 'hole_punches' entry must be a list.")
+    for record in records:
+        valid = isinstance(record, Mapping) and isinstance(record.get("id"), str)
+        if valid:
+            center, diameter = record.get("center"), record.get("diameter")
+            valid = (
+                isinstance(center, (list, tuple)) and len(center) == 2
+                and all(_is_number(value) and math.isfinite(value) for value in center)
+                and _is_number(diameter) and math.isfinite(diameter) and diameter > 0.0
+                and (
+                    "segments" not in record
+                    or (type(record["segments"]) is int and record["segments"] >= 3)
+                )
+            )
+        if not valid:
+            raise ValueError(
+                f"Hole punch record {record!r} needs an id, a center [x, y], a "
+                "positive diameter, and, if it has segments, at least 3 of them."
+            )
+    return copy.deepcopy(records)
+
+
+def _check_loadable(data: Mapping) -> None:
+    """Raise ValueError for data that the readers would refuse.
+
+    The savers run this, so a file that is written can be read back.
+    """
+    points, surfaces = data["points"], data["surfaces"]
+    for line_id, line in data["lines"].items():
+        _loaded_line(line_id, line, points)
+    for surface_id, surface in surfaces.items():
+        _loaded_vertices(surface_id, surface, points)
+    _loaded_surface_holes(data.get("surface_holes", {}), surfaces, points)
+    _loaded_hole_records(data.get("hole_punches", []))
+
+
+_AUTO_ID = re.compile(r"(\d+)")
+
+
+def _next_auto_number(prefix: str, ids) -> int:
+    """One more than the largest number in the IDs ``<prefix><number>``."""
+    numbers = [
+        int(key[len(prefix):]) for key in ids
+        if isinstance(key, str) and key.startswith(prefix)
+        and _AUTO_ID.fullmatch(key, len(prefix))
+    ]
+    return max(numbers, default=-1) + 1
+
+
+# Kinds of the lines between two panels; a side line is the edge of one panel.
+_INTERIOR_KINDS = frozenset({"valley", "mountain", "rigid"})
+
+
+def _kind_mismatch(first: str, second: str) -> str:
+    """The error label for two line kinds that cannot share a stretch."""
+    if {first, second} == {"valley", "mountain"}:
+        return "Mountain/valley mismatch"
+    return "Line kind mismatch"
+
+
+def _line_entry(line_id, a, b, tol: float) -> tuple:
+    """A line's ID, bounding box widened by tol, direction from a to b, and tol."""
+    x0, x1 = (a.x, b.x) if a.x < b.x else (b.x, a.x)
+    y0, y1 = (a.y, b.y) if a.y < b.y else (b.y, a.y)
+    return line_id, x0 - tol, y0 - tol, x1 + tol, y1 + tol, b.x - a.x, b.y - a.y, tol
+
+
+class _LineGrid:
+    """Lines bucketed by the grid cells their bounding boxes cover.
+
+    It finds the lines near a new line while a layout operation adds many
+    lines. Each entry is a line's ``_line_entry``, so most lines are ruled
+    out without looking them up. Cells are twice as wide as a typical line:
+    the median of the first 64 when the grid is built, otherwise the first
+    one added. A line that would cover more than ``MAX_CELLS`` cells goes to
+    a list that every lookup includes.
+    """
+
+    MAX_CELLS = 64
+
+    def __init__(self, entries):
+        # The cell size only affects speed, so a sample of widths will do.
+        widths = sorted(max(e[3] - e[1], e[4] - e[2]) for e in entries[:64])
+        self.size = 2.0 * widths[len(widths) // 2] if widths else None
+        self.cells: dict = {}
+        self.wide: list = []
+        add = self.add
+        for entry in entries:
+            add(entry)
+
+    def _span(self, x0, y0, x1, y1):
+        """The cell index ranges of a box, or None if they are too many."""
+        size = self.size
+        try:
+            i0, i1 = math.floor(x0 / size), math.floor(x1 / size)
+            j0, j1 = math.floor(y0 / size), math.floor(y1 / size)
+        except (OverflowError, ValueError):  # infinite or undefined coordinates
+            return None
+        if (i1 - i0 + 1) * (j1 - j0 + 1) > self.MAX_CELLS:
+            return None
+        return range(i0, i1 + 1), range(j0, j1 + 1)
+
+    def add(self, entry) -> None:
+        _, x0, y0, x1, y1, _, _, _ = entry
+        size = self.size
+        if not size:
+            size = self.size = 2.0 * max(x1 - x0, y1 - y0) or None
+            if size is None:
+                self.wide.append(entry)
+                return
+        try:
+            i0, i1 = math.floor(x0 / size), math.floor(x1 / size)
+            j0, j1 = math.floor(y0 / size), math.floor(y1 / size)
+        except (OverflowError, ValueError):  # infinite or undefined coordinates
+            self.wide.append(entry)
+            return
+        if (i1 - i0 + 1) * (j1 - j0 + 1) > self.MAX_CELLS:
+            self.wide.append(entry)
+            return
+        cells = self.cells
+        for i in range(i0, i1 + 1):
+            for j in range(j0, j1 + 1):
+                cell = cells.get((i, j))
+                if cell is None:
+                    cells[i, j] = [entry]
+                else:
+                    cell.append(entry)
+
+    def near(self, x0, y0, x1, y1) -> Optional[list]:
+        """Entries whose cells meet the box, or None to look at every line.
+
+        An entry in several cells is listed once for each.
+        """
+        if not self.size:
+            return list(self.wide)
+        span = self._span(x0, y0, x1, y1)
+        if span is None:
+            return None
+        found = list(self.wide)
+        cells = self.cells
+        for i in span[0]:
+            for j in span[1]:
+                found.extend(cells.get((i, j), ()))
+        return found
+
+
 @dataclass
 class Point2D:
     id: str
@@ -95,11 +344,23 @@ class TwoDDrawer:
         - There is no "void" surface type.
         - A void/cavity is represented by simply not adding a surface there.
         - Boundary lines around a void can still be drawn as "side" lines.
+
+    ``unit`` is a supported length unit, stored as its abbreviation ("mm",
+    "in", ...). A point added within ``point_tol + rel_tol * max(|x|, |y|)``
+    of an existing point is that point. ``point_tol`` is a distance in the
+    pattern's unit; the ``rel_tol`` part grows with the distance from the
+    origin, as floating-point rounding does, so a pattern far from the
+    origin still merges the points it computes twice. Lines are compared
+    with the same tolerance, at least 1e-9.
     """
 
-    def __init__(self, unit: str = "mm", point_tol: float = 1e-9):
+    # Lines this close still overlap when point_tol is zero.
+    _MIN_LINE_TOL = 1e-9
+
+    def __init__(self, unit: str = "mm", point_tol: float = 1e-9, rel_tol: float = 1e-12):
         self.unit = unit
         self.point_tol = point_tol
+        self.rel_tol = rel_tol
 
         self.points: Dict[str, Point2D] = {}
         self.lines: Dict[str, Line2D] = {}
@@ -116,6 +377,117 @@ class TwoDDrawer:
         self._surface_count = 0
         self._geometry_indexes = None
         self._point_index = None
+        self._line_grid = None
+        self._undo_log = None
+
+    @property
+    def unit(self) -> str:
+        """The length unit, as its abbreviation ("mm", "in", ...)."""
+        return self._unit
+
+    @unit.setter
+    def unit(self, value) -> None:
+        self._unit = length_unit(value)
+
+    @property
+    def point_tol(self) -> float:
+        """The distance within which two points are one, near the origin."""
+        return self._point_tol
+
+    @point_tol.setter
+    def point_tol(self, value) -> None:
+        self._point_tol = finite("point_tol", value, nonnegative=True)
+
+    @property
+    def rel_tol(self) -> float:
+        """How much the point tolerance grows per unit of distance from the origin."""
+        return self._rel_tol
+
+    @rel_tol.setter
+    def rel_tol(self, value) -> None:
+        self._rel_tol = finite("rel_tol", value, nonnegative=True)
+
+    def _merge_tolerance(self, x: float, y: float) -> float:
+        """How far from (x, y) another point may be and still be the same point."""
+        return self._point_tol + self._rel_tol * max(abs(x), abs(y))
+
+    def _line_tolerance(self, a, b) -> float:
+        """The tolerance for comparing the line from point a to point b with others."""
+        magnitude = max(abs(a.x), abs(a.y), abs(b.x), abs(b.y))
+        return max(self._point_tol, self._MIN_LINE_TOL) + self._rel_tol * magnitude
+
+    def _bucket_points(self, width: float):
+        """Index every point by square cells of ``width``; None if no width fits."""
+        if not (math.isfinite(width) and width > 0.0):
+            return None
+        buckets = {}
+        for order, (pid, point) in enumerate(self.points.items()):
+            bucket = self._point_bucket(point.x, point.y, width)
+            if bucket is not None:
+                buckets.setdefault(bucket, []).append((order, pid))
+        return width, buckets
+
+    @contextmanager
+    def _all_or_nothing(self):
+        """Undo everything a drawing operation did if it raises.
+
+        Drawing operations append points, lines, surfaces, hole records, and
+        ``attrs`` entries, and may give an existing line another kind, which
+        :meth:`add_line` records. Dictionaries and lists keep their order, so
+        their sizes say what was appended. Nested operations share the
+        outermost record.
+        """
+        if self._undo_log is not None:
+            yield
+            return
+        record = (
+            len(self.points), len(self.lines), len(self.surfaces),
+            len(self.hole_punches),
+            {sid: len(loops) for sid, loops in self.surface_holes.items()},
+            (self._point_count, self._line_count, self._surface_count),
+            {key: (value, len(value) if isinstance(value, (list, dict)) else None)
+             for key, value in self.attrs.items()},
+        )
+        self._undo_log = []
+        try:
+            yield
+        except BaseException:
+            self._undo(record, self._undo_log)
+            raise
+        finally:
+            self._undo_log = None
+
+    def _undo(self, record, kinds) -> None:
+        num_points, num_lines, num_surfaces, num_holes, loops, counters, attrs = record
+        for line, kind in reversed(kinds):
+            line.kind = kind
+        for table, size in ((self.points, num_points), (self.lines, num_lines),
+                            (self.surfaces, num_surfaces)):
+            for key in list(table)[size:]:
+                del table[key]
+        del self.hole_punches[num_holes:]
+        for sid in list(self.surface_holes):
+            if sid in loops:
+                del self.surface_holes[sid][loops[sid]:]
+            else:
+                del self.surface_holes[sid]
+        self._point_count, self._line_count, self._surface_count = counters
+        for key in [key for key in self.attrs if key not in attrs]:
+            del self.attrs[key]
+        for key, (value, size) in attrs.items():
+            self.attrs[key] = value
+            if isinstance(value, list):
+                del value[size:]
+            elif isinstance(value, dict):
+                for item in list(value)[size:]:
+                    del value[item]
+
+    def _set_line_kind(self, line: Line2D, kind: str) -> None:
+        """Change a line's kind, noting the old one for an active undo record."""
+        if line.kind != kind:
+            if self._undo_log is not None:
+                self._undo_log.append((line, line.kind))
+            line.kind = kind
 
     @contextmanager
     def _index_geometry(self):
@@ -127,26 +499,33 @@ class TwoDDrawer:
         if self._geometry_indexes is not None:
             yield
             return
-        line_index, surface_index = {}, {}
+        line_index, surface_index, entries = {}, {}, []
+        points = self.points
+        base, rel = max(self._point_tol, self._MIN_LINE_TOL), self._rel_tol
         for lid, line in self.lines.items():
             line_index.setdefault(self._canonical_line_key(line.start, line.end), lid)
+            if line.kind != "construction":
+                a, b = points.get(line.start), points.get(line.end)
+                if a is not None and b is not None:
+                    tol = base + rel * max(abs(a.x), abs(a.y), abs(b.x), abs(b.y))
+                    entries.append(_line_entry(lid, a, b, tol))
         for sid, surface in self.surfaces.items():
             surface_index.setdefault(self._canonical_surface_key(surface.vertices), sid)
-        point_index = None
-        if math.isfinite(self.point_tol) and self.point_tol > 0:
-            buckets = {}
-            for order, (pid, point) in enumerate(self.points.items()):
-                bucket = self._point_bucket(point.x, point.y, self.point_tol)
-                if bucket is not None:
-                    buckets.setdefault(bucket, []).append((order, pid))
-            point_index = self.point_tol, buckets
+        # Cells as wide as the tolerance of the point farthest from the origin.
+        magnitude = max(
+            (max(abs(point.x), abs(point.y)) for point in points.values()), default=0.0,
+        )
+        point_index = self._bucket_points(self._merge_tolerance(magnitude, 0.0))
+        line_grid = _LineGrid(entries)
         self._geometry_indexes = line_index, surface_index
         self._point_index = point_index
+        self._line_grid = line_grid
         try:
             yield
         finally:
             self._geometry_indexes = None
             self._point_index = None
+            self._line_grid = None
 
     @staticmethod
     def _point_bucket(x, y, width):
@@ -160,56 +539,54 @@ class TwoDDrawer:
     def from_metadata(cls, metadata: dict) -> "TwoDDrawer":
         """
         Build a 2D drawer from metadata produced by to_dict() or save_json().
+
+        The data is checked as it is read: a 3D model, coordinates that are
+        not finite numbers, unknown line kinds, and references to missing
+        points or surfaces raise ValueError. The drawer owns copies of
+        everything it reads, and its new IDs continue after the largest
+        ones in the data.
         """
-        info = metadata.get("metadata", {})
+        info = _loaded_info(metadata)
+        if info.get("dimension") == 3 or info.get("format") == MODEL_FORMAT:
+            raise ValueError(
+                "This is a 3D model, not a 2D pattern. Load it with "
+                "Cadder.from_json() or Cadder.from_3d_metadata()."
+            )
         drawer = cls(
             unit=info.get("unit", "mm"),
             point_tol=info.get("point_tol", 1e-9),
+            rel_tol=info.get("rel_tol", 1e-12),
         )
 
-        for point_id, coords in metadata.get("points", {}).items():
-            if len(coords) < 2:
+        for point_id, coords in _loaded_table(metadata, "points").items():
+            three = isinstance(coords, list) and len(coords) == 3
+            x, y, *z = _loaded_coordinates(point_id, coords, 3 if three else 2)
+            if z and z[0] != 0.0:
                 raise ValueError(
-                    f"Point '{point_id}' must contain at least [x, y]."
+                    f"Point '{point_id}' has the height z = {z[0]:g}, but a 2D "
+                    "pattern is flat. Load 3D models with Cadder.from_json()."
                 )
-            drawer.points[point_id] = Point2D(
-                point_id,
-                float(coords[0]),
-                float(coords[1]),
-            )
+            drawer.points[point_id] = Point2D(point_id, x, y)
 
-        for line_id, line in metadata.get("lines", {}).items():
-            kind = line.get("kind", "side")
-            drawer._check_line_kind(kind)
-            drawer._check_point_exists(line["start"])
-            drawer._check_point_exists(line["end"])
-            drawer.lines[line_id] = Line2D(
-                line_id,
-                line["start"],
-                line["end"],
-                kind,
-            )
+        for line_id, line in _loaded_table(metadata, "lines").items():
+            start, end, kind = _loaded_line(line_id, line, drawer.points)
+            drawer.lines[line_id] = Line2D(line_id, start, end, kind)
 
-        for surface_id, surface in metadata.get("surfaces", {}).items():
-            vertices = list(surface["vertices"])
-            for point_id in vertices:
-                drawer._check_point_exists(point_id)
+        for surface_id, surface in _loaded_table(metadata, "surfaces").items():
+            vertices = _loaded_vertices(surface_id, surface, drawer.points)
             drawer.surfaces[surface_id] = Surface2D(surface_id, vertices)
 
-        drawer.hole_punches = list(metadata.get("hole_punches", []))
-        drawer.surface_holes = {
-            str(surface_id): [list(loop) for loop in loops]
-            for surface_id, loops in metadata.get("surface_holes", {}).items()
-        }
+        drawer.hole_punches = _loaded_hole_records(metadata.get("hole_punches", []))
+        drawer.surface_holes = _loaded_surface_holes(
+            metadata.get("surface_holes", {}), drawer.surfaces, drawer.points,
+        )
 
         # Every other top-level entry belongs to the pattern family.
         drawer.attrs = {
             key: copy.deepcopy(value) for key, value in metadata.items()
             if key not in PATTERN_JSON_KEYS
         }
-        drawer._point_count = len(drawer.points)
-        drawer._line_count = len(drawer.lines)
-        drawer._surface_count = len(drawer.surfaces)
+        drawer._sync_id_counters()
 
         return drawer
 
@@ -217,28 +594,43 @@ class TwoDDrawer:
     def from_json(cls, filename: str) -> "TwoDDrawer":
         """
         Load 2D metadata from JSON and build a TwoDDrawer.
+
+        A 3D model file raises ValueError; load it with ``Cadder.from_json``.
         """
-        with open(filename, "r", encoding="utf-8") as file:
-            return cls.from_metadata(json.load(file))
+        return cls.from_metadata(read_json(filename))
+
+    def _sync_id_counters(self) -> None:
+        """Continue the automatic IDs after the largest ones in use."""
+        self._point_count = _next_auto_number("p", self.points)
+        self._line_count = _next_auto_number("l", self.lines)
+        self._surface_count = _next_auto_number("s", self.surfaces)
 
     # ------------------------------------------------------------
     # ID helpers
     # ------------------------------------------------------------
 
+    # Automatic IDs skip IDs that are already taken, such as custom ones.
+
     def _new_point_id(self) -> str:
-        pid = f"p{self._point_count}"
-        self._point_count += 1
-        return pid
+        while True:
+            pid = f"p{self._point_count}"
+            self._point_count += 1
+            if pid not in self.points:
+                return pid
 
     def _new_line_id(self) -> str:
-        lid = f"l{self._line_count}"
-        self._line_count += 1
-        return lid
+        while True:
+            lid = f"l{self._line_count}"
+            self._line_count += 1
+            if lid not in self.lines:
+                return lid
 
     def _new_surface_id(self) -> str:
-        sid = f"s{self._surface_count}"
-        self._surface_count += 1
-        return sid
+        while True:
+            sid = f"s{self._surface_count}"
+            self._surface_count += 1
+            if sid not in self.surfaces:
+                return sid
 
     # ------------------------------------------------------------
     # Validation helpers
@@ -277,26 +669,28 @@ class TwoDDrawer:
     def _resolve_overlapped_line_kind(
         existing_kind: LineKind,
         new_kind: LineKind,
+        line_id: str = "",
     ) -> LineKind:
         """
-        Decide the final line kind when a new line overlaps an existing line.
+        Decide the kind of a line drawn again along the same stretch.
 
-        Construction lines yield to every other kind, a crease replaces a
-        side or rigid line, and otherwise the existing kind stays. A valley
-        drawn over a mountain (or the reverse) is an error.
+        Construction lines yield to every other kind. A side line is the edge
+        of one panel, so a crease or rigid line drawn along it, as where a
+        neighboring panel is attached, replaces it, and a side line drawn
+        along one of those leaves it. Two different kinds of the lines
+        between panels, a valley and a mountain or a crease and a rigid
+        line, are an error.
         """
         if existing_kind == new_kind or new_kind == "construction":
             return existing_kind
-        if existing_kind == "construction":
+        if existing_kind in ("construction", "side"):
             return new_kind
-
-        creases = {"valley", "mountain"}
-        if existing_kind in creases and new_kind in creases:
-            raise ValueError(
-                f"Conflicting crease assignment: existing line is "
-                f"'{existing_kind}', but new line is '{new_kind}'."
-            )
-        return new_kind if new_kind in creases else existing_kind
+        if new_kind == "side":
+            return existing_kind
+        raise ValueError(
+            f"{_kind_mismatch(existing_kind, new_kind)}: line '{line_id}' is "
+            f"{existing_kind}, but the new line with the same endpoints is {new_kind}."
+        )
 
     # ------------------------------------------------------------
     # Find existing objects
@@ -314,27 +708,36 @@ class TwoDDrawer:
         Args:
             x: x coordinate.
             y: y coordinate.
-            tol: coordinate tolerance. If None, use self.point_tol.
+            tol: coordinate tolerance. If None, use the pattern's tolerance
+                at (x, y), ``point_tol + rel_tol * max(|x|, |y|)``.
 
         Returns:
-            Existing point ID if found; otherwise None.
+            The ID of the first point added within the tolerance; otherwise None.
         """
-        if tol is None:
-            tol = self.point_tol
+        automatic = tol is None
+        if automatic:
+            tol = self._point_tol + self._rel_tol * max(abs(x), abs(y))
 
-        if self._point_index is not None and tol == self._point_index[0]:
-            bucket = self._point_bucket(x, y, tol)
-            if bucket is not None:
+        index = self._point_index
+        if index is not None and math.isfinite(tol) and tol >= 0.0:
+            width, buckets = index
+            if automatic and tol > width:
+                # Points farther from the origin than the indexed ones have a
+                # larger tolerance: index again with cells that fit it.
+                index = self._point_index = self._bucket_points(2.0 * tol)
+                width, buckets = index
+            # One cell more than the tolerance needs covers floating-point
+            # rounding at exact tolerance boundaries (e.g. -tiny versus +tol).
+            reach = 2 if tol <= width else math.ceil(tol / width) + 1
+            bucket = self._point_bucket(x, y, width)
+            if bucket is not None and reach <= 4:
                 # Nearby cells include points across cell boundaries. Keep the
                 # exact circular tolerance and the first inserted match, even
                 # when candidates are visited in a different spatial order.
-                buckets = self._point_index[1]
                 best = None
                 bx, by = bucket
-                # A second neighboring cell covers floating-point rounding at
-                # exact tolerance boundaries (e.g. -tiny versus +tol).
-                for ix in range(bx - 2, bx + 3):
-                    for iy in range(by - 2, by + 3):
+                for ix in range(bx - reach, bx + reach + 1):
+                    for iy in range(by - reach, by + reach + 1):
                         for order, pid in buckets.get((ix, iy), ()):
                             if best is not None and order >= best[0]:
                                 continue
@@ -422,6 +825,8 @@ class TwoDDrawer:
         """
         x = float(x)
         y = float(y)
+        if not (math.isfinite(x) and math.isfinite(y)):
+            raise ValueError(f"Point coordinates must be finite numbers; got ({x}, {y}).")
 
         existing_id = self.find_point_by_coordinate(x, y)
 
@@ -457,8 +862,16 @@ class TwoDDrawer:
         """
         Add one line segment.
 
-        If the same geometric line already exists, the line is merged instead
-        of creating a duplicate.
+        A line along the stretch of an existing line, even between other
+        point IDs, is the same line: it merges, and that line's ID is
+        returned. Their kinds combine, and every line along the stretch takes
+        the combined kind: a side line is the edge of one panel, so a crease
+        or rigid line replaces it, and construction lines yield to every
+        other kind. A valley and a mountain line that share any stretch raise
+        ValueError (mountain/valley mismatch), as do a crease and a rigid
+        line (line kind mismatch). Other lines that share only part of their
+        length raise ValueError (length mismatch); construction lines may
+        overlap anything. After an error the pattern is unchanged.
 
         Args:
             start: start point ID.
@@ -485,10 +898,28 @@ class TwoDDrawer:
 
         if existing_line_id is not None:
             existing_line = self.lines[existing_line_id]
-            existing_line.kind = self._resolve_overlapped_line_kind(
-                existing_line.kind, kind,
+            resolved = self._resolve_overlapped_line_kind(
+                existing_line.kind, kind, existing_line_id,
             )
+            if resolved != existing_line.kind:
+                # The line takes the new kind, so compare it again with the
+                # lines it overlaps. Lines along the same stretch between
+                # other point IDs take the combined kind as well.
+                entry, same = self._check_overlap(start, end, resolved, existing_line_id)
+                resolved = self._combined_kind(resolved, same)
+                if existing_line.kind == "construction":
+                    self._index_line(existing_line_id, entry)
+                for line in (existing_line, *(self.lines[lid] for lid in same)):
+                    self._set_line_kind(line, resolved)
             return existing_line_id
+
+        if kind != "construction":
+            entry, same = self._check_overlap(start, end, kind)
+            if same:
+                combined = self._combined_kind(kind, same)
+                for lid in same:
+                    self._set_line_kind(self.lines[lid], combined)
+                return same[0]
 
         if line_id is None:
             line_id = self._new_line_id()
@@ -499,7 +930,134 @@ class TwoDDrawer:
         self.lines[line_id] = Line2D(line_id, start, end, kind)
         if self._geometry_indexes is not None:
             self._geometry_indexes[0][self._canonical_line_key(start, end)] = line_id
+        if kind != "construction":
+            self._index_line(line_id, entry)
         return line_id
+
+    def _combined_kind(self, kind: str, line_ids) -> str:
+        """The kind that ``kind`` and the kinds of ``line_ids`` combine into."""
+        for lid in line_ids:
+            kind = self._resolve_overlapped_line_kind(self.lines[lid].kind, kind, lid)
+        return kind
+
+    def _overlap(
+        self,
+        first: Tuple[str, str],
+        second: Tuple[str, str],
+    ) -> Optional[Tuple[float, float, float, float]]:
+        """How two lines overlap: None, or the shared length, both lengths, and tol.
+
+        Two lines overlap when the shorter lies within ``tol`` of the longer
+        one and they share more than ``tol`` of it; lines that only meet at
+        an end do not overlap. ``tol`` is the larger of the two lines'
+        tolerances.
+        """
+        (a, b), (c, d) = ([self.points[pid] for pid in line] for line in (first, second))
+        tol = max(self._line_tolerance(a, b), self._line_tolerance(c, d))
+        lengths = (math.hypot(b.x - a.x, b.y - a.y), math.hypot(d.x - c.x, d.y - c.y))
+        if lengths[0] < lengths[1]:
+            a, b, c, d = c, d, a, b
+        length = max(lengths)
+        if length <= tol:
+            return None
+        ux, uy = (b.x - a.x) / length, (b.y - a.y) / length
+        along = []
+        for point in (c, d):
+            dx, dy = point.x - a.x, point.y - a.y
+            if abs(dx * uy - dy * ux) > tol:
+                return None
+            along.append(dx * ux + dy * uy)
+        shared = min(length, max(along)) - max(0.0, min(along))
+        return (shared, *lengths, tol) if shared > tol else None
+
+    def _check_overlap(
+        self,
+        start: str,
+        end: str,
+        kind: str,
+        skip: Optional[str] = None,
+    ) -> Tuple[tuple, List[str]]:
+        """Compare a new line with the lines it overlaps.
+
+        Lines with the same two endpoint IDs are handled by :meth:`add_line`;
+        this finds the lines that share a stretch with the new one in any
+        other way, leaving out construction lines. A line along the same
+        stretch is the same line, and the two kinds combine as for equal
+        endpoints. Lines that share only part of their length are a length
+        mismatch, or a kind mismatch if their kinds could not share a
+        stretch at all. ``skip`` is the line taking this kind. Return the new
+        line's ``_line_entry`` and the lines along the same stretch, in the
+        order they were added.
+        """
+        a, b = self.points[start], self.points[end]
+        tol = self._line_tolerance(a, b)
+        entry = _line_entry(None, a, b, tol)
+        _, bx0, by0, bx1, by1, dx, dy, _ = entry
+        length2 = dx * dx + dy * dy
+        grid = self._line_grid
+        candidates = grid.near(bx0, by0, bx1, by1) if grid is not None else None
+        if candidates is None:
+            candidates = self._line_entries()
+        lines, points = self.lines, self.points
+        same, partial = [], None
+        seen = set()
+        for lid, x0, y0, x1, y1, ex, ey, etol in candidates:
+            if x1 < bx0 or x0 > bx1 or y1 < by0 or y0 > by1:
+                continue
+            # Lines that overlap are parallel: the cross product of their
+            # directions is at most 2 tol times the longer length.
+            t = etol if etol > tol else tol
+            cross = dx * ey - dy * ex
+            if cross * cross > 4.04 * t * t * max(length2, ex * ex + ey * ey):
+                continue
+            if lid in seen:
+                continue
+            seen.add(lid)
+            line = lines.get(lid)
+            if (line is None or lid == skip or line.kind == "construction"
+                    or line.start not in points or line.end not in points):
+                continue
+            overlap = self._overlap((start, end), (line.start, line.end))
+            if overlap is None:
+                continue
+            shared, new_length, old_length, pair_tol = overlap
+            if max(new_length, old_length) - shared <= pair_tol:
+                self._resolve_overlapped_line_kind(line.kind, kind, lid)
+                same.append(lid)
+            elif line.kind != kind and {line.kind, kind} <= _INTERIOR_KINDS:
+                raise ValueError(
+                    f"{_kind_mismatch(kind, line.kind)}: the new {kind} line "
+                    f"{start}-{end} overlaps {line.kind} line '{lid}'."
+                )
+            elif partial is None:
+                partial = lid, line.kind, overlap
+        if partial is not None:
+            lid, other, (shared, new_length, old_length, _) = partial
+            raise ValueError(
+                f"Length mismatch: the new {kind} line {start}-{end} "
+                f"(length {new_length:.9g}) overlaps {other} line '{lid}' "
+                f"(length {old_length:.9g}) along {shared:.9g} only, leaving "
+                f"{max(new_length, old_length) - shared:.3g} unshared; lines "
+                "merge only when they are the same line."
+            )
+        if len(same) > 1:
+            order = {lid: index for index, lid in enumerate(lines)}
+            same.sort(key=order.__getitem__)
+        return entry, same
+
+    def _line_entries(self):
+        """The ``_line_entry`` of every line but construction lines."""
+        points = self.points
+        for lid, line in self.lines.items():
+            if line.kind != "construction":
+                a, b = points.get(line.start), points.get(line.end)
+                if a is not None and b is not None:
+                    yield _line_entry(lid, a, b, self._line_tolerance(a, b))
+
+    def _index_line(self, line_id: str, entry) -> None:
+        """Enter a line in the index of the layout operation, if one is active."""
+        if self._line_grid is not None:
+            self._line_grid.add((line_id, *entry[1:]))
 
     def add_surface(
         self,
@@ -548,18 +1106,19 @@ class TwoDDrawer:
 
             return existing_surface_id
 
-        if surface_id is None:
-            surface_id = self._new_surface_id()
+        # A boundary line that is refused takes the new panel away with it.
+        with self._all_or_nothing():
+            if surface_id is None:
+                surface_id = self._new_surface_id()
 
-        if surface_id in self.surfaces:
-            raise ValueError(f"Surface id '{surface_id}' already exists.")
+            if surface_id in self.surfaces:
+                raise ValueError(f"Surface id '{surface_id}' already exists.")
 
-        self.surfaces[surface_id] = Surface2D(surface_id, list(vertices))
-        if self._geometry_indexes is not None:
-            self._geometry_indexes[1][self._canonical_surface_key(vertices)] = surface_id
-
-        if auto_boundary:
-            self._add_boundary_lines(vertices, boundary_kind)
+            self.surfaces[surface_id] = Surface2D(surface_id, list(vertices))
+            if self._geometry_indexes is not None:
+                self._geometry_indexes[1][self._canonical_surface_key(vertices)] = surface_id
+            if auto_boundary:
+                self._add_boundary_lines(vertices, boundary_kind)
 
         return surface_id
 
@@ -569,18 +1128,19 @@ class TwoDDrawer:
         boundary_kind: LineKind = "side",
     ) -> None:
         """
-        Add boundary lines around a polygonal surface.
+        Add boundary lines around a polygonal surface, all or none of them.
 
         Existing overlapped lines are automatically merged by add_line().
         """
         n = len(vertices)
 
-        for i in range(n):
-            self.add_line(
-                vertices[i],
-                vertices[(i + 1) % n],
-                kind=boundary_kind,
-            )
+        with self._all_or_nothing():
+            for i in range(n):
+                self.add_line(
+                    vertices[i],
+                    vertices[(i + 1) % n],
+                    kind=boundary_kind,
+                )
 
     # ------------------------------------------------------------
     # Convenience geometry
@@ -639,41 +1199,91 @@ class TwoDDrawer:
         remains available to the existing 2D and CAD exporters. The hole
         metadata is also retained for drawing and JSON round-tripping.
         Pass ``surface_id`` to attach the cut to a panel for folding,
-        stacking, and export as an inner face boundary in 3D.
+        stacking, and export as an inner face boundary in 3D. The cut must
+        then lie inside that panel and apart from the panel's other holes;
+        touching them at a single point is allowed. The cut's points are
+        ``<hole_id>_p0``, ``<hole_id>_p1``, ...; without ``hole_id``, the
+        first free ID ``hole_<n>`` is used.
         """
         diameter = finite("diameter", diameter, positive=True)
         segments = integer("segments", segments, minimum=8)
+        try:
+            cx, cy = center
+        except (TypeError, ValueError):
+            raise ValueError(f"center must be a pair (x, y); got {center!r}.") from None
+        cx, cy = finite("center x", cx), finite("center y", cy)
         if surface_id is not None and surface_id not in self.surfaces:
             raise ValueError(f"Surface '{surface_id}' does not exist.")
 
         if hole_id is None:
-            hole_id = f"hole_{len(self.hole_punches)}"
-        if any(hole.get("id") == hole_id for hole in self.hole_punches):
+            hole_id = self._new_hole_id(segments)
+        elif any(hole.get("id") == hole_id for hole in self.hole_punches):
             raise ValueError(f"Hole id '{hole_id}' already exists.")
 
-        cx, cy = float(center[0]), float(center[1])
         radius = diameter / 2.0
-        point_ids = [
-            self.add_point(
+        corners = [
+            (
                 cx + radius * math.cos(2.0 * math.pi * index / segments),
                 cy + radius * math.sin(2.0 * math.pi * index / segments),
-                point_id=f"{hole_id}_p{index}",
             )
             for index in range(segments)
         ]
-        self._add_boundary_lines(point_ids, "side")
-
-        self.hole_punches.append(
-            {
-                "id": hole_id,
-                "center": [cx, cy],
-                "diameter": diameter,
-                "segments": segments,
-            }
-        )
         if surface_id is not None:
-            self.surface_holes.setdefault(surface_id, []).append(point_ids)
+            self._check_hole_fits(hole_id, surface_id, corners)
+        with self._all_or_nothing():
+            point_ids = [
+                self.add_point(x, y, point_id=f"{hole_id}_p{index}")
+                for index, (x, y) in enumerate(corners)
+            ]
+            self._add_boundary_lines(point_ids, "side")
+
+            self.hole_punches.append(
+                {
+                    "id": hole_id,
+                    "center": [cx, cy],
+                    "diameter": diameter,
+                    "segments": segments,
+                }
+            )
+            if surface_id is not None:
+                self.surface_holes.setdefault(surface_id, []).append(point_ids)
         return hole_id
+
+    def _new_hole_id(self, segments: int) -> str:
+        """The first ID ``hole_<n>``, from the number of holes on, free for a hole and its points."""
+        taken = {hole.get("id") for hole in self.hole_punches}
+        number = len(self.hole_punches)
+        while True:
+            hole_id = f"hole_{number}"
+            if hole_id not in taken and not any(
+                f"{hole_id}_p{index}" in self.points for index in range(segments)
+            ):
+                return hole_id
+            number += 1
+
+    def _check_hole_fits(self, hole_id: str, surface_id: str, corners) -> None:
+        """Refuse a cut that is not inside its panel, apart from the panel's other holes."""
+        from shapely.geometry import Polygon
+        from shapely.validation import explain_validity
+
+        def ring(point_ids):
+            return [(self.points[pid].x, self.points[pid].y) for pid in point_ids]
+
+        outline = ring(self.surfaces[surface_id].vertices)
+        holes = [ring(loop) for loop in self.surface_holes.get(surface_id, [])]
+        panel = Polygon(outline, holes)
+        if not panel.is_valid:
+            raise ValueError(
+                f"Panel '{surface_id}' and its holes do not form a valid polygon "
+                f"({explain_validity(panel)}), so no hole can be added to it."
+            )
+        punched = Polygon(outline, [*holes, corners])
+        if not punched.is_valid:
+            raise ValueError(
+                f"Hole punch '{hole_id}' does not fit in panel '{surface_id}': it "
+                "must lie inside the panel and apart from the panel's other holes "
+                f"({explain_validity(punched)})."
+            )
 
     # ------------------------------------------------------------
     # Counters / summary
@@ -732,17 +1342,18 @@ class TwoDDrawer:
         """Return an independent copy, like ``ndarray.copy()``."""
         return copy.deepcopy(self)
 
-    def to_dict(self) -> dict:
-        """
-        Convert the pattern into a JSON-friendly dictionary.
-        """
+    def _data(self, attrs: bool) -> dict:
+        """The pattern as new plain data, with ``attrs`` as JSON data or without them."""
         data = {
             "metadata": {
+                "format": PATTERN_FORMAT,
+                "dimension": 2,
                 "unit": self.unit,
                 "point_tol": self.point_tol,
+                "rel_tol": self.rel_tol,
             },
             "points": {
-                pid: [p.x, p.y]
+                pid: [float(p.x), float(p.y)]
                 for pid, p in self.points.items()
             },
             "lines": {
@@ -755,31 +1366,66 @@ class TwoDDrawer:
             },
             "surfaces": {
                 sid: {
-                    "vertices": surface.vertices,
+                    "vertices": list(surface.vertices),
                 }
                 for sid, surface in self.surfaces.items()
             },
         }
 
-        reserved = PATTERN_JSON_KEYS & self.attrs.keys()
-        if reserved:
-            raise ValueError(f"attrs cannot use the reserved keys {sorted(reserved)}.")
-        data.update(self.attrs)
+        if attrs:
+            reserved = PATTERN_JSON_KEYS & self.attrs.keys()
+            if reserved:
+                raise ValueError(f"attrs cannot use the reserved keys {sorted(reserved)}.")
+            for key, value in self.attrs.items():
+                if not isinstance(key, str):
+                    raise TypeError(f"attrs has the key {key!r}; JSON keys must be strings.")
+                data[key] = json_ready(value, f"attrs[{key!r}]")
 
         if self.hole_punches:
-            data["hole_punches"] = self.hole_punches
+            data["hole_punches"] = (
+                json_ready(self.hole_punches, "hole_punches") if attrs
+                else copy.deepcopy(self.hole_punches)
+            )
 
         if self.surface_holes:
-            data["surface_holes"] = self.surface_holes
+            data["surface_holes"] = {
+                sid: [list(loop) for loop in loops]
+                for sid, loops in self.surface_holes.items()
+            }
 
+        return data
+
+    def to_dict(self) -> dict:
+        """
+        Convert the pattern into a JSON-friendly dictionary.
+
+        The dictionary is new data: changing it leaves the pattern as it is.
+        Each ``attrs`` entry becomes a top-level entry. Tuples and NumPy
+        arrays in them become lists and NumPy scalars numbers, as in a JSON
+        file; other values that JSON cannot hold, and dictionary keys that
+        are not strings, raise TypeError. Reserved keys, coordinates that are
+        not finite, and anything :meth:`from_metadata` would refuse, such as
+        a line to a missing point after a direct edit, raise ValueError, so
+        the data can always be read back.
+        """
+        data = self._data(attrs=True)
+        for pid, (x, y) in data["points"].items():
+            if not (math.isfinite(x) and math.isfinite(y)):
+                raise ValueError(
+                    f"Point '{pid}' has the coordinates ({x}, {y}); JSON data "
+                    "needs finite numbers."
+                )
+        _check_loadable(data)
         return data
 
     def save_json(self, filename: str) -> None:
         """
         Save the current pattern as a JSON file.
+
+        Anything :meth:`to_dict` refuses raises before the file is written,
+        so an existing file is left as it was.
         """
-        with open(filename, "w", encoding="utf-8") as f:
-            json.dump(self.to_dict(), f, indent=2)
+        write_json(self.to_dict(), filename)
 
     def to_dxf_string(self, **options) -> str:
         """Convert the current pattern to an ASCII DXF string.
@@ -788,7 +1434,7 @@ class TwoDDrawer:
         """
         from ..io.dxf_export import dxf_string_from_metadata
 
-        return dxf_string_from_metadata(self.to_dict(), **options)
+        return dxf_string_from_metadata(self._data(attrs=False), **options)
 
     def save_dxf(self, filename: str, **options):
         """
@@ -813,7 +1459,7 @@ class TwoDDrawer:
         """
         from ..io.dxf_export import save_dxf
 
-        return save_dxf(self.to_dict(), filename, **options)
+        return save_dxf(self._data(attrs=False), filename, **options)
 
     # ------------------------------------------------------------
     # Drawing
@@ -827,8 +1473,8 @@ class TwoDDrawer:
         show_surface_ids: bool = False,
         equal_axis: bool = True,
         figsize: Tuple[float, float] = (10, 10),
-        save_fig: bool = False,
-        save_path: str = "pattern.png",
+        *,
+        save_path: Optional[str] = None,
         dpi: int = 300,
         show: bool = True,
     ) -> Tuple["Figure", "Axes"]:
@@ -836,12 +1482,11 @@ class TwoDDrawer:
         Draw the 2D pattern using matplotlib and return ``(fig, ax)``.
 
         Args:
-            save_fig:
-                If True, save the figure with fig.savefig().
             save_path:
-                Output path used when save_fig is True.
+                If given, save the figure there with fig.savefig(), creating
+                missing folders.
             dpi:
-                Image resolution used when save_fig is True.
+                Image resolution of the saved figure.
             show:
                 If True, call plt.show(). Pass False to keep the figure open
                 for further changes, or to draw without a display; the caller
@@ -877,20 +1522,31 @@ class TwoDDrawer:
                 cx, cy = (sum(values) / len(polygon) for values in zip(*polygon))
                 ax.text(cx, cy, surface.id, ha="center", va="center")
 
-        # Mask the polygonal cut-line interiors so hole punches are visible
-        # as holes in the 2D preview. Their side-line boundaries are drawn
-        # below and remain available to CAD export.
+        # Mask the hole interiors so hole punches are visible as holes in the
+        # 2D preview. A hole is masked through its own points, so the mask
+        # moves with them; only a recorded hole whose points are gone is
+        # masked from its record. The side-line boundaries are drawn below
+        # and remain available to CAD export.
+        hole_loops = [loop for loops in self.surface_holes.values() for loop in loops]
+        attached = {pid for loop in hole_loops for pid in loop}
+        circles = []
         for hole in self.hole_punches:
-            cx, cy = hole["center"]
-            ax.add_patch(
-                Circle(
-                    (cx, cy),
-                    hole["diameter"] / 2.0,
-                    facecolor="white",
-                    edgecolor="none",
-                    zorder=1.5,
-                )
-            )
+            loop = [f"{hole['id']}_p{index}" for index in range(int(hole.get("segments", 0)))]
+            if loop and all(pid in self.points for pid in loop):
+                if not attached.issuperset(loop):
+                    hole_loops.append(loop)
+            else:
+                circles.append(hole)
+        if hole_loops:
+            ax.add_collection(PolyCollection(
+                [[xy(pid) for pid in loop] for loop in hole_loops],
+                facecolors="white", edgecolors="none", zorder=1.5,
+            ))
+        for hole in circles:
+            ax.add_patch(Circle(
+                tuple(hole["center"]), hole["diameter"] / 2.0,
+                facecolor="white", edgecolor="none", zorder=1.5,
+            ))
 
         # Draw lines
         segments = {}
@@ -929,7 +1585,9 @@ class TwoDDrawer:
         ax.grid(True, alpha=0.3)
         add_line_legend(ax, set(segments))
 
-        if save_fig:
+        if save_path is not None:
+            save_path = Path(save_path).expanduser()
+            save_path.parent.mkdir(parents=True, exist_ok=True)
             fig.savefig(save_path, dpi=dpi)
 
         if show:

@@ -26,7 +26,7 @@ from typing import Iterable
 
 import numpy as np
 
-from .metadata import _hex_units, hex_constraint_plan, iter_local_creases
+from .metadata import _hex_units, checked_hex_plan, iter_local_creases
 
 
 def _unit_quads(owner, unit) -> dict[int, str]:
@@ -47,6 +47,7 @@ def snap_lines(owner) -> list[tuple[str, ...]]:
     sets are returned in a stable order. Every parallelogram is in exactly
     one line.
     """
+    checked_hex_plan(owner)
     parent: dict[str, str] = {}
 
     def find(item):
@@ -121,6 +122,7 @@ def fold_with_snapped_panels(
     fold = np.deg2rad(180.0 - float(dihedral_deg))
     if not 0.0 < fold < np.pi:
         raise ValueError("dihedral_deg must be between 0 and 180 degrees.")
+    kinds = checked_hex_plan(model).triangle_kinds
     snapped = set(snapped)
     point_ids = model.point_ids
     flat = model.coordinates
@@ -136,8 +138,6 @@ def fold_with_snapped_panels(
         graph[first].append((second, shift))
         graph[second].append((first, -shift))
 
-    plan = hex_constraint_plan(model)
-    kinds = plan.triangle_kinds
     scale = max(1.0, float(np.ptp(flat[:, :2], axis=0).max()))
     moves: dict[str, np.ndarray] = {}
     for root in sorted(graph, key=lambda sid: (kinds[sid] != "valley", sid)):

@@ -10,13 +10,13 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
-import json
 from pathlib import Path
 import re
-from typing import Any, Iterable
+from typing import Iterable
 
 import numpy as np
 
+from .._json import json_ready, write_json
 from .._validation import finite
 from ._units import length_unit, mm_per_unit
 
@@ -31,16 +31,34 @@ _STEP_LENGTH_TOLERANCE = 1e-7
 
 
 def model_to_dict(model) -> dict:
-    """Return the current 3D configuration as JSON-compatible metadata."""
+    """Return the current 3D configuration as JSON-compatible metadata.
+
+    The dictionary is new data. ``attrs`` entries become top-level entries
+    by the JSON rules of :meth:`TwoDDrawer.to_dict`: values JSON cannot
+    hold raise TypeError, and reserved keys, coordinates that are not
+    finite, and anything :meth:`Cadder.from_3d_metadata` would refuse raise
+    ValueError, so the data can always be read back.
+    """
+    from ..core.cadder import MODEL_JSON_KEYS
+    from ..core.two_d_drawer import MODEL_FORMAT, _check_loadable
+
+    coordinates = model.coordinates
+    finite_rows = np.isfinite(coordinates).all(axis=1)
+    if not finite_rows.all():
+        index = int(np.argmin(finite_rows))
+        raise ValueError(
+            f"Point '{model.point_ids[index]}' has the coordinates "
+            f"{tuple(coordinates[index])}; JSON data needs finite numbers."
+        )
     data = {
         "metadata": {
-            "format": "OrigamiCAD 3D",
+            "format": MODEL_FORMAT,
             "dimension": 3,
             "unit": model.unit,
         },
         "points": {
-            pid: [float(point.x), float(point.y), float(point.z)]
-            for pid, point in model.points.items()
+            pid: [float(x), float(y), float(z)]
+            for pid, (x, y, z) in zip(model.point_ids, coordinates)
         },
         "lines": {},
         "surfaces": {},
@@ -59,26 +77,29 @@ def model_to_dict(model) -> dict:
             "vertices": model._surface_vertices(surface_id),
         }
 
-    from ..core.cadder import MODEL_JSON_KEYS
-
     reserved = MODEL_JSON_KEYS & model.attrs.keys()
     if reserved:
         raise ValueError(f"attrs cannot use the reserved keys {sorted(reserved)}.")
     for key, value in model.attrs.items():
-        data[key] = _json_ready(value)
+        if not isinstance(key, str):
+            raise TypeError(f"attrs has the key {key!r}; JSON keys must be strings.")
+        data[key] = json_ready(value, f"attrs[{key!r}]")
+    if getattr(model, "hole_punches", None):
+        data["hole_punches"] = json_ready(model.hole_punches, "hole_punches")
     if getattr(model, "surface_holes", None):
-        data["surface_holes"] = _json_ready(model.surface_holes)
+        data["surface_holes"] = json_ready(model.surface_holes, "surface_holes")
 
+    _check_loadable(data)
     return data
 
 
 def save_json(model, filename: str | Path) -> Path:
-    """Write the current 3D metadata to JSON."""
-    path = Path(filename)
-    with path.open("w", encoding="utf-8") as file:
-        json.dump(model_to_dict(model), file, indent=2)
-        file.write("\n")
-    return path
+    """Write the current 3D metadata to JSON.
+
+    Anything :func:`model_to_dict` refuses raises before the file is
+    written, so an existing file is left as it was.
+    """
+    return write_json(model_to_dict(model), filename)
 
 
 def save_stl(
@@ -87,30 +108,29 @@ def save_stl(
     thickness: float = 0.0,
     solid_name: str = "OrigamiCAD",
 ) -> Path:
-    """Write an ASCII STL surface mesh or a collection of solid panels."""
+    """Write an ASCII STL surface mesh or a collection of solid panels.
+
+    The whole file is made first, so a panel that cannot be meshed raises
+    and leaves an existing file as it was.
+    """
     path = Path(filename)
     name = _safe_name(solid_name)
-    triangles = _mesh_triangles(model, thickness)
-
-    with path.open("w", encoding="ascii", newline="\n") as file:
-        file.write(f"solid {name}\n")
-        for triangle in triangles:
-            normal = _triangle_normal(triangle)
-            file.write(
-                "  facet normal "
-                f"{_number(normal[0])} {_number(normal[1])} {_number(normal[2])}\n"
-            )
-            file.write("    outer loop\n")
-            for vertex in triangle:
-                file.write(
-                    "      vertex "
-                    f"{_number(vertex[0])} "
-                    f"{_number(vertex[1])} "
-                    f"{_number(vertex[2])}\n"
-                )
-            file.write("    endloop\n  endfacet\n")
-        file.write(f"endsolid {name}\n")
-
+    lines = [f"solid {name}"]
+    for triangle in _mesh_triangles(model, thickness):
+        normal = _triangle_normal(triangle)
+        lines.append(
+            "  facet normal "
+            f"{_number(normal[0])} {_number(normal[1])} {_number(normal[2])}"
+        )
+        lines.append("    outer loop")
+        lines.extend(
+            "      vertex "
+            f"{_number(vertex[0])} {_number(vertex[1])} {_number(vertex[2])}"
+            for vertex in triangle
+        )
+        lines.append("    endloop\n  endfacet")
+    lines.append(f"endsolid {name}")
+    path.write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
     return path
 
 
@@ -644,9 +664,31 @@ def _shell_geometry(
                 hole_polygon = hole_polygon[::-1]
 
             inner_indices.append(shared_indices(hole_point_ids, hole_polygon))
+        if hole_loops:
+            _check_face_holes(surface_id, polygon, [loop for _, loop in hole_loops], normal)
         face_inner_indices.append(inner_indices)
 
     return np.array(coordinates), face_indices, face_names, face_inner_indices
+
+
+def _check_face_holes(surface_id, polygon, holes, normal) -> None:
+    """Refuse holes that are not inside their panel, apart from each other."""
+    from shapely.geometry import Polygon
+    from shapely.validation import explain_validity
+
+    # Project onto the panel's plane.
+    u_axis = polygon[1] - polygon[0]
+    u_axis = u_axis / np.linalg.norm(u_axis)
+    basis = np.column_stack((u_axis, np.cross(normal, u_axis)))
+    face = Polygon(
+        (polygon - polygon[0]) @ basis,
+        [(hole - polygon[0]) @ basis for hole in holes],
+    )
+    if not face.is_valid:
+        raise ValueError(
+            f"The holes of panel {surface_id!r} must lie inside it and apart "
+            f"from each other ({explain_validity(face)})."
+        )
 
 
 def _merge_coplanar_faces(
@@ -880,18 +922,6 @@ def _triangle_normal(triangle: np.ndarray) -> np.ndarray:
     if magnitude < 1e-12:
         raise ValueError("Cannot export a degenerate triangle with zero area.")
     return normal / magnitude
-
-
-def _json_ready(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {str(key): _json_ready(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_ready(item) for item in value]
-    if isinstance(value, np.ndarray):
-        return [_json_ready(item) for item in value.tolist()]
-    if isinstance(value, np.generic):
-        return value.item()
-    return value
 
 
 def _safe_name(name: str) -> str:

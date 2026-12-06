@@ -3,6 +3,7 @@ from __future__ import annotations
 import copy
 from collections.abc import Mapping
 from contextlib import contextmanager
+import math
 from dataclasses import dataclass
 from itertools import combinations
 from typing import Dict, Iterable, List, Literal, Optional, Tuple
@@ -11,10 +12,22 @@ import numpy as np
 from scipy.optimize import least_squares
 from scipy.sparse import csr_matrix
 
+from .._json import read_json
+from .._units import length_unit
 from ._direct import solve_direct
 from ._evaluation import AXIS_INDEX, CompiledConstraints
 from .jacobian import JacobianBuilder
 from .topology import panel_rigidity_plan
+from .two_d_drawer import (
+    PATTERN_FORMAT,
+    _loaded_coordinates,
+    _loaded_hole_records,
+    _loaded_info,
+    _loaded_line,
+    _loaded_surface_holes,
+    _loaded_table,
+    _loaded_vertices,
+)
 from .visualization import CadVisualizationMixin
 
 ConstraintKind = Literal[
@@ -127,7 +140,9 @@ class SolveReport:
     x: np.ndarray
 
 # Top-level entries of the 3D JSON format that the core itself reads.
-MODEL_JSON_KEYS = frozenset({"metadata", "points", "lines", "surfaces", "surface_holes"})
+MODEL_JSON_KEYS = frozenset({
+    "metadata", "points", "lines", "surfaces", "hole_punches", "surface_holes",
+})
 
 
 class Cadder(CadVisualizationMixin):
@@ -142,7 +157,7 @@ class Cadder(CadVisualizationMixin):
     """
 
     def __init__(self, unit: str = "mm"):
-        self.unit = str(unit)
+        self.unit = unit
         # Coordinates of all points in one array [x0, y0, z0, x1, ...]. The
         # array may be longer than needed so that add_point() grows it rarely.
         self._point_ids: list[str] = []
@@ -153,6 +168,9 @@ class Cadder(CadVisualizationMixin):
         # Optional inner boundary loops for panel faces. Each key is a surface
         # ID and each value is a list of loops containing point IDs.
         self.surface_holes: dict[str, list[list[str]]] = {}
+        # The hole-punch records of the 2D pattern (ID, center, diameter, and
+        # segments), kept so that the pattern comes back whole from 3D.
+        self.hole_punches: list[dict] = []
         self.constraints: Dict[str, Constraint] = {}
         # Data of the pattern family that made this model, such as the
         # hexagon unit cells. It travels with the model through conversions,
@@ -161,6 +179,15 @@ class Cadder(CadVisualizationMixin):
 
         self._constraint_count = 0
         self._bar_constraint_index = None
+
+    @property
+    def unit(self) -> str:
+        """The length unit, as its abbreviation ("mm", "in", ...)."""
+        return self._unit
+
+    @unit.setter
+    def unit(self, value) -> None:
+        self._unit = length_unit(value)
 
     # ------------------------------------------------------------
     # Constructors
@@ -171,24 +198,25 @@ class Cadder(CadVisualizationMixin):
         """
         Build a Cadder model from a TwoDDrawer object.
 
-        2D points are lifted into 3D by setting z = 0.
+        2D points are lifted into 3D by setting z = 0. The model owns copies
+        of the pattern's lines, surfaces, holes, and ``attrs``.
         """
         model = cls(unit=getattr(drawer, "unit", "mm"))
         model._set_points(
             drawer.points,
             [(point.x, point.y, 0.0) for point in drawer.points.values()],
         )
-
-        metadata = drawer.to_dict()
-        model.lines = metadata["lines"]
-        model.surfaces = {
-            sid: {"vertices": list(surface["vertices"])}
-            for sid, surface in metadata["surfaces"].items()
+        model.lines = {
+            lid: {"start": line.start, "end": line.end, "kind": line.kind}
+            for lid, line in drawer.lines.items()
         }
-        model.surface_holes = copy.deepcopy(
-            getattr(drawer, "surface_holes", {})
-        )
-        model.attrs = copy.deepcopy(drawer.attrs)
+        model.surfaces = {
+            sid: {"vertices": list(surface.vertices)}
+            for sid, surface in drawer.surfaces.items()
+        }
+        model.surface_holes = copy.deepcopy(getattr(drawer, "surface_holes", {}))
+        model.hole_punches = copy.deepcopy(getattr(drawer, "hole_punches", []))
+        model.attrs = copy.deepcopy(getattr(drawer, "attrs", {}))
 
         return model
 
@@ -196,21 +224,40 @@ class Cadder(CadVisualizationMixin):
     def from_3d_metadata(cls, metadata: dict) -> "Cadder":
         """
         Build a Cadder model from direct 3D metadata.
+
+        The data is checked as it is read: a 2D pattern, coordinates that are
+        not three finite numbers, unknown line kinds (a line without a kind
+        is a side line, as in 2D), and references to missing points or
+        surfaces raise ValueError. The model owns copies of everything it
+        reads.
         """
-        model = cls(unit=metadata.get("metadata", {}).get("unit", "mm"))
+        info = _loaded_info(metadata)
+        if info.get("dimension") == 2 or info.get("format") == PATTERN_FORMAT:
+            raise ValueError(
+                "This is a 2D pattern, not a 3D model. Load it with "
+                "TwoDDrawer.from_json() and convert it with Cadder.from_drawer()."
+            )
+        model = cls(unit=info.get("unit", "mm"))
 
-        for pid, coords in metadata["points"].items():
-            if len(coords) != 3:
-                raise ValueError(
-                    f"Point '{pid}' must have 3 coordinates [x, y, z]."
-                )
-        model._set_points(metadata["points"], list(metadata["points"].values()))
-
-        model.lines = metadata.get("lines", {})
-        model.surfaces = metadata.get("surfaces", {})
-        model.surface_holes = copy.deepcopy(
-            metadata.get("surface_holes", {})
+        points = _loaded_table(metadata, "points")
+        model._set_points(
+            points,
+            [_loaded_coordinates(pid, coords, 3) for pid, coords in points.items()],
         )
+        model.lines = {}
+        for line_id, line in _loaded_table(metadata, "lines").items():
+            start, end, kind = _loaded_line(line_id, line, model._point_index)
+            model.lines[line_id] = {"start": start, "end": end, "kind": kind}
+        model.surfaces = {
+            surface_id: {
+                "vertices": _loaded_vertices(surface_id, surface, model._point_index),
+            }
+            for surface_id, surface in _loaded_table(metadata, "surfaces").items()
+        }
+        model.surface_holes = _loaded_surface_holes(
+            metadata.get("surface_holes", {}), model.surfaces, model._point_index,
+        )
+        model.hole_punches = _loaded_hole_records(metadata.get("hole_punches", []))
         # Every other top-level entry belongs to the pattern family.
         model.attrs = {
             key: copy.deepcopy(value) for key, value in metadata.items()
@@ -218,6 +265,16 @@ class Cadder(CadVisualizationMixin):
         }
 
         return model
+
+    @classmethod
+    def from_json(cls, filename) -> "Cadder":
+        """Load a model saved with :meth:`save_json`.
+
+        The file has no constraints; :func:`fold` and :func:`fold_creases`
+        add the ones they need. A 2D pattern file raises ValueError; load it
+        with ``TwoDDrawer.from_json`` and convert it with :meth:`from_drawer`.
+        """
+        return cls.from_3d_metadata(read_json(filename))
 
     def to_2d_drawer(self, point_tol: float = 1e-9):
         """
@@ -240,6 +297,7 @@ class Cadder(CadVisualizationMixin):
 
         for line_id in self.lines:
             start, end, kind = self._line_info(line_id)
+            drawer._check_line_kind(kind)
             drawer.lines[line_id] = Line2D(
                 id=line_id,
                 start=start,
@@ -255,9 +313,8 @@ class Cadder(CadVisualizationMixin):
 
         drawer.attrs = copy.deepcopy(self.attrs)
         drawer.surface_holes = copy.deepcopy(self.surface_holes)
-        drawer._point_count = len(drawer.points)
-        drawer._line_count = len(drawer.lines)
-        drawer._surface_count = len(drawer.surfaces)
+        drawer.hole_punches = copy.deepcopy(self.hole_punches)
+        drawer._sync_id_counters()
 
         return drawer
 
@@ -276,6 +333,11 @@ class Cadder(CadVisualizationMixin):
     def add_point(self, point_id: str, x: float, y: float, z: float) -> None:
         if point_id in self._point_index:
             raise ValueError(f"Point '{point_id}' already exists.")
+        x, y, z = float(x), float(y), float(z)
+        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
+            raise ValueError(
+                f"Point '{point_id}' must have finite coordinates; got ({x}, {y}, {z})."
+            )
 
         count = len(self._point_ids)
         if 3 * (count + 1) > self._buffer.size:
@@ -283,7 +345,7 @@ class Cadder(CadVisualizationMixin):
             grown = np.zeros(max(3 * (count + 1), 2 * self._buffer.size, 24))
             grown[: 3 * count] = self._buffer[: 3 * count]
             self._buffer = grown
-        self._buffer[3 * count: 3 * count + 3] = (float(x), float(y), float(z))
+        self._buffer[3 * count: 3 * count + 3] = (x, y, z)
         self._point_index[point_id] = count
         self._point_ids.append(point_id)
 
@@ -348,6 +410,10 @@ class Cadder(CadVisualizationMixin):
         if len(index) != len(point_ids):
             raise ValueError("Point IDs must be unique.")
         xyz = np.array(coordinates, dtype=float).reshape(len(point_ids), 3)
+        finite_rows = np.isfinite(xyz).all(axis=1)
+        if not finite_rows.all():
+            bad = point_ids[int(np.argmin(finite_rows))]
+            raise ValueError(f"Point '{bad}' must have finite coordinates.")
         self._point_ids, self._point_index, self._buffer = point_ids, index, xyz.ravel()
 
     def _select_points(self, point_ids) -> None:
@@ -456,9 +522,12 @@ class Cadder(CadVisualizationMixin):
         for pid in points:
             if pid not in self.points:
                 raise ValueError(f"Point '{pid}' does not exist.")
-        if constraint_id is None:
+        while constraint_id is None:
+            # Automatic IDs skip IDs that are already taken, such as custom ones.
             constraint_id = f"c{self._constraint_count}"
             self._constraint_count += 1
+            if constraint_id in self.constraints:
+                constraint_id = None
         if constraint_id in self.constraints:
             raise ValueError(f"Constraint '{constraint_id}' already exists.")
         self.constraints[constraint_id] = Constraint(constraint_id, kind, data)
@@ -613,12 +682,17 @@ class Cadder(CadVisualizationMixin):
         constraint_id: Optional[str] = None,
         sign: int = +1,
         crease_kind: Optional[str] = None,
+        initial_angle: Optional[float] = None,
     ) -> str:
         """Drive a crease by a signed change of its dihedral angle.
 
-        The current signed angle is stored as the reference, so the residual is
+        The residual is
         ``wrap_to_pi((current_angle - initial_angle) - target_increment)``.
-        Unlike a cosine target, this distinguishes mountain from valley folds.
+        ``initial_angle`` is the signed angle the change is measured from,
+        in ``unit``; by default it is the angle the crease has now. On a model
+        that is already folded, pass the flat angle, pi, to measure from the
+        flat state. Unlike a cosine target, this distinguishes mountain from
+        valley folds.
         """
         points = (edge_start, edge_end, point_left, point_right)
         for pid in points:
@@ -626,6 +700,11 @@ class Cadder(CadVisualizationMixin):
                 raise ValueError(f"Point '{pid}' does not exist.")
         if edge_start == edge_end:
             raise ValueError("Dihedral edge cannot have zero length.")
+        current_angle = self.signed_dihedral_angle(*points)  # checks the geometry
+        initial_angle = (
+            current_angle if initial_angle is None
+            else self._angle_to_rad(initial_angle, unit=unit)
+        )
         return self._add_constraint(
             "dihedral_signed_increment",
             {
@@ -633,7 +712,7 @@ class Cadder(CadVisualizationMixin):
                 "edge_end": edge_end,
                 "point_left": point_left,
                 "point_right": point_right,
-                "initial_angle": self.signed_dihedral_angle(*points),
+                "initial_angle": initial_angle,
                 "target_increment": self._angle_to_rad(target_increment, unit=unit),
                 "sign": int(sign),
                 "crease_kind": crease_kind,
@@ -676,6 +755,90 @@ class Cadder(CadVisualizationMixin):
                 self.add_bar_length_constraint(
                     p1, p2, constraint_id=constraint_id, merge_if_duplicate=True
                 )
+
+    def add_crease_constraints(
+        self,
+        line_ids: Optional[Iterable[str]] = None,
+    ) -> Dict[str, str]:
+        """Add one dihedral constraint per crease; return {line ID: constraint ID}.
+
+        A crease is a valley or mountain line shared by exactly two panels. Its
+        constraint, ``crease_<line ID>``, holds the angle between those two
+        panels, measured from the flat state: the target increment is
+        ``sign * (pi - dihedral)``, with ``sign`` +1 for a valley and -1 for a
+        mountain line, and starts at 0 (flat). The fold direction is read from
+        the flat x-y layout, so new constraints need a flat model; existing
+        constraints under these IDs are kept as they are. ``line_ids`` limits
+        the creases; naming a line that is not such a crease raises ValueError.
+        """
+        creases = self._crease_lines()
+        if line_ids is None:
+            selected = list(creases)
+        else:
+            selected = list(dict.fromkeys(line_ids))
+            unknown = [lid for lid in selected if lid not in creases]
+            if unknown:
+                raise ValueError(f"These lines are not creases between two panels: {unknown}.")
+        missing = [lid for lid in selected if f"crease_{lid}" not in self.constraints]
+        if missing and not self._is_flat():
+            raise ValueError(
+                "Crease angles are measured from the flat state, so new crease "
+                "constraints need the flat model. Fold the flat model, or a model "
+                f"returned by fold_creases, which keeps them. Missing: {missing[:5]}."
+            )
+        result = {}
+        for lid in selected:
+            cid = f"crease_{lid}"
+            if cid not in self.constraints:
+                start, end, kind, (first, second) = creases[lid]
+                left = self._far_vertex(first, start, end)
+                right = self._far_vertex(second, start, end)
+                start, end = self._orient_flat_crease_triangle_right(start, end, left)
+                self.add_dihedral_signed_increment_constraint(
+                    start, end, left, right, target_increment=0.0, unit="rad",
+                    constraint_id=cid, sign=+1 if kind == "valley" else -1,
+                    crease_kind=kind,
+                )
+            result[lid] = cid
+        return result
+
+    def _crease_lines(self) -> Dict[str, tuple]:
+        """The creases: {line ID: (start, end, kind, [its two panels])}."""
+        panels_of_edge: dict[frozenset, list[str]] = {}
+        for sid in self.surfaces:
+            vertices = self._surface_vertices(sid)
+            for index, pid in enumerate(vertices):
+                edge = frozenset((pid, vertices[(index + 1) % len(vertices)]))
+                panels_of_edge.setdefault(edge, []).append(sid)
+        creases = {}
+        for lid in self.lines:
+            start, end, kind = self._line_info(lid)
+            panels = panels_of_edge.get(frozenset((start, end)), [])
+            if kind in ("valley", "mountain") and len(panels) == 2:
+                creases[lid] = start, end, kind, panels
+        return creases
+
+    def _far_vertex(self, surface_id: str, start: str, end: str) -> str:
+        """The vertex of a panel farthest from the line through one of its edges."""
+        a, b = self.point_array(start)[:2], self.point_array(end)[:2]
+        direction = (b - a) / np.linalg.norm(b - a)
+
+        def distance(pid):
+            offset = self.point_array(pid)[:2] - a
+            return abs(direction[0] * offset[1] - direction[1] * offset[0])
+
+        return max(
+            (pid for pid in self._surface_vertices(surface_id) if pid not in (start, end)),
+            key=distance,
+        )
+
+    def _is_flat(self, tol: float = 1e-9) -> bool:
+        """Whether every point has the same height, as in a flat pattern."""
+        if not self._point_ids:
+            return True
+        xyz = self.coordinates
+        extent = max(1.0, float(np.ptp(xyz[:, :2], axis=0).max()))
+        return float(np.ptp(xyz[:, 2])) <= tol * extent
 
     # ------------------------------------------------------------
     # Residual evaluation

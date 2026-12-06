@@ -8,7 +8,7 @@ import numpy as np
 
 from ...core._evaluation import CompiledConstraints
 from ...core._tangent import predict_dihedral_tangent
-from ...core.cadder import Constraint
+from ...core.folding import HybridInfo, _current_dihedrals, _panel_vector, _working_copy
 from ...core.panel_holes import cut_point_ids, panel_only_geometry
 from .metadata import _hex_creases, _hex_units, hex_constraint_plan, normalize_hex_creases
 
@@ -30,17 +30,6 @@ class ConstraintInfo:
 
 
 @dataclass(frozen=True)
-class HybridInfo:
-    """How the tangent prediction and the final refinement went."""
-
-    requested_steps: int
-    completed_steps: int
-    refinement_nfev: int
-    linear_iterations: int
-    fallback_reason: Optional[str]
-
-
-@dataclass(frozen=True)
 class FoldResult:
     """Folded model and solver diagnostics."""
 
@@ -58,26 +47,6 @@ class KinematicsAnalysis:
     mobility: int
     num_variables: int
     num_residuals: int
-
-
-# fold() changes the data of these constraints in place (new targets and
-# heights), so its working copy gets its own copies of them.
-_RETARGETED = ("dihedral_signed_increment", "surface_z_value")
-
-
-def _working_copy(model: Cadder) -> Cadder:
-    """A copy that fold() may change. Unchanged topology stays shared.
-
-    The copy owns its coordinates and its constraint dictionary; only the
-    constraints fold() retargets are copied. Copying the whole model with
-    ``copy.deepcopy`` would take longer than the fold itself.
-    """
-    work = model._copy_with_own_points()
-    work.constraints = {
-        cid: Constraint(c.id, c.kind, dict(c.data)) if c.kind in _RETARGETED else c
-        for cid, c in model.constraints.items()
-    }
-    return work
 
 
 def dihedral_constraint_id(unit_count: int, local_index: int, side: str) -> str:
@@ -123,8 +92,16 @@ class _HexagonKinematics:
         return plan.triangles, plan.triangle_kinds
 
     def _add_dihedral_constraints(self, fold_amount: float, entries) -> list[str]:
-        """Add or retarget one signed hinge per physical crease."""
+        """Add or retarget one signed hinge per physical crease.
+
+        A new hinge measures its fold from the flat pattern, where its signed
+        angle is pi, so it suits a folded model without hinges as well, such
+        as one loaded from a 3D JSON file. Its orientation comes from the x-y
+        layout of its triangle, which stays level and face up in every
+        hexagon fold; a folded model that breaks this raises ValueError.
+        """
         constraint_ids = []
+        created = []
         for crease, (unit_count, local_index, side) in entries:
             constraint_id = dihedral_constraint_id(unit_count, local_index, side)
             constraint_ids.append(constraint_id)
@@ -150,7 +127,20 @@ class _HexagonKinematics:
                 point_left=triangle_point, point_right=quad_point,
                 target_increment=sign * fold_amount, unit="rad", sign=sign,
                 crease_kind=crease["kind"], constraint_id=constraint_id,
+                initial_angle=np.pi,
             )
+            created.append(constraint_id)
+        if created and not self._is_flat():
+            angles = _current_dihedrals(self._model, created, self.coordinate_vector)
+            reversed_creases = int(np.count_nonzero(angles > np.pi + 1e-6))
+            if reversed_creases:
+                raise ValueError(
+                    "This folded model has creases folded against their "
+                    f"mountain/valley labels ({reversed_creases} of {len(created)}), "
+                    "as in a model turned upside down or mirrored, so their angles "
+                    "cannot be measured from the flat pattern. Fold the flat "
+                    "pattern instead."
+                )
         return constraint_ids
 
     def _add_frame_constraints(self, surface_id: str) -> None:
@@ -467,19 +457,6 @@ class _HexagonKinematics:
             )
 
 
-def _panel_vector(name, value, coordinate_indices, full_size, panel_size):
-    """Reduce a full-model vector to panel points; accept one already reduced."""
-    value = np.asarray(value, dtype=float)
-    if value.size == full_size:
-        return value.ravel()[coordinate_indices]
-    if value.size != panel_size:
-        raise ValueError(
-            f"Expected {name} size {full_size} (with holes) or "
-            f"{panel_size} (panel points), but got {value.size}."
-        )
-    return value
-
-
 def fold(
     model: Cadder,
     final_dihedral: float = 110.0,
@@ -527,7 +504,12 @@ def fold(
     the tangent steps start from the angle that model is folded to rather
     than from 180 degrees. If the hinges of the starting coordinates are not
     at one common angle, prediction is skipped and
-    ``result.hybrid.fallback_reason`` says so.
+    ``result.hybrid.fallback_reason`` says so. A folded model without these
+    constraints, such as one loaded from a 3D JSON file (constraints are not
+    saved), folds again the same way: new hinges measure from the flat
+    pattern, so the fold continues from the angle the model is at. Creases
+    folded against their mountain/valley labels, as in a model turned upside
+    down, raise ValueError.
 
     ``valley_z`` is the height the valley panels are pinned to. It need not
     match the pattern's current height, and folding again with a different

@@ -31,7 +31,7 @@ from scipy.sparse import csr_matrix
 
 from ...core.clearance import _surface_triangles, _triangle_distance
 from .closure import _lattice
-from .metadata import _hex_units, hex_constraint_plan
+from .metadata import _hex_units, checked_hex_plan
 from .snap_lines import _quad_links, _unit_quads, fold_with_snapped_panels
 
 
@@ -280,6 +280,7 @@ def most_compact_fold(
     """
     if cargo_contact not in ("slide", "fixed"):
         raise ValueError("cargo_contact must be 'slide' or 'fixed'.")
+    kinds = checked_hex_plan(model).triangle_kinds
     fold = np.deg2rad(180.0 - float(dihedral_deg))
     cosine = float(np.cos(fold))
     point_ids = model.point_ids
@@ -397,7 +398,6 @@ def most_compact_fold(
 
     objective = np.concatenate((-np.ones(n_quads), np.zeros(2 * n_triangles)))
     integrality = np.concatenate((np.ones(n_quads), np.zeros(2 * n_triangles)))
-    kinds = hex_constraint_plan(model).triangle_kinds
 
     def panel_triangles(panel):
         return [panel] if panel in kinds else list(links[panel][:2])

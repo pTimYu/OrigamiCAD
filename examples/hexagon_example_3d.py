@@ -40,7 +40,6 @@ def main() -> None:
     OUTPUT_DIR.mkdir(exist_ok=True)
 
     model.draw(
-        # save_fig=True,
         # save_path=f"{OUTPUT_DIR}/3D_hexagon.png"
     )
 

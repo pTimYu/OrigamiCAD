@@ -198,6 +198,23 @@ def hex_constraint_plan(owner):
     return owner._hex_constraint_cache[1]
 
 
+def checked_hex_plan(owner):
+    """Validate the owner's hexagon metadata and return its constraint plan.
+
+    Unlike :func:`hex_constraint_plan`, this leaves the metadata as it is,
+    so functions that only read a caller's pattern or model use it before
+    they read the metadata: inconsistent metadata raises ValueError here
+    instead of showing up later as a geometric error. The plan is cached on
+    the owner under the metadata as stored.
+    """
+    signature = _plan_signature(owner)
+    cached = getattr(owner, "_hex_constraint_cache", None)
+    if cached is None or cached[0] != signature:
+        cached = signature, _normalized(owner)[2]
+        owner._hex_constraint_cache = cached
+    return cached[1]
+
+
 def _validate_physical(crease):
     try:
         edge = crease["edge"]
@@ -294,8 +311,55 @@ def normalize_hex_creases(owner):
     Validate before replacing metadata. Existing registry IDs survive normal
     loads and cavity removal; consistent legacy descriptions are interned.
     """
+    units, registry, plan = _normalized(owner)
+    owner.attrs["hex_units"] = units
+    owner.attrs["hex_creases"] = registry
+    owner._hex_constraint_cache = _plan_signature(owner), plan
+
+
+_UNIT_LISTS = ("mid", "side", "triangles", "parallelograms", "surfaces",
+               "triangle_kinds", "local_creases")
+
+
+def _check_unit_records(owner, units, registry) -> None:
+    """Raise ValueError unless the unit records have the shape the code reads.
+
+    The surfaces a unit lists must exist. Its point lists are checked where
+    they are read, because panel-only models leave out points that only
+    lines use.
+    """
+    if not isinstance(units, list):
+        raise ValueError("attrs['hex_units'] must be a list of unit records.")
+    if not isinstance(registry, dict):
+        raise ValueError("attrs['hex_creases'] must map crease IDs to creases.")
+    for unit in units:
+        if not isinstance(unit, dict):
+            raise ValueError(f"A hex unit must be a record (a dict); got {unit!r}.")
+        count = unit.get("count")
+        if type(count) is not int:
+            raise ValueError(f"A hex unit needs an integer 'count'; got {count!r}.")
+        for key in _UNIT_LISTS:
+            if not isinstance(unit.get(key, []), list):
+                raise ValueError(f"Hex unit {count}: '{key}' must be a list.")
+        for key in ("triangles", "parallelograms", "surfaces"):
+            missing = [sid for sid in unit.get(key, []) if sid not in owner.surfaces]
+            if missing:
+                raise ValueError(
+                    f"Hex unit {count} lists missing surfaces in '{key}': {missing[:5]}."
+                )
+        for record in unit.get("triangle_kinds", []) + unit.get("local_creases", []):
+            if not isinstance(record, dict):
+                raise ValueError(f"Hex unit {count} has a record that is not a dict: {record!r}.")
+
+
+def _normalized(owner):
+    """Return normalized copies of the owner's units and registry, and their plan.
+
+    Raise ValueError for inconsistent metadata. The owner is not changed.
+    """
     registry = _hex_creases(owner)
     units = _hex_units(owner)
+    _check_unit_records(owner, units, registry)
     normalized_registry, index, normalized_units = {}, {}, []
     counts = set()
     for unit in units:
@@ -332,6 +396,4 @@ def normalize_hex_creases(owner):
     # Compile after layout merging/cavity removal, or while loading metadata.
     # Validate before publishing either the normalized records or the plan.
     plan = _compile_constraint_plan(owner, normalized_units, normalized_registry)
-    owner.attrs["hex_units"] = normalized_units
-    owner.attrs["hex_creases"] = normalized_registry
-    owner._hex_constraint_cache = _plan_signature(owner), plan
+    return normalized_units, normalized_registry, plan

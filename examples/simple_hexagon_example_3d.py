@@ -30,7 +30,6 @@ def main() -> None:
 
     model.draw(
         figsize=(10, 10),
-        # save_fig=True,
         # save_path=f"{OUTPUT_DIR}/3D_simple_hexagon.png"
     )
 

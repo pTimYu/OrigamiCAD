@@ -1,6 +1,7 @@
 """OrigamiCAD: small tools for 2D crease patterns and 3D origami kinematics."""
 
 from .core.cadder import Cadder, Constraint, ConstraintKind, Point3D, SolveReport
+from .core.folding import CreaseFoldResult, HybridInfo, fold_creases
 from .core.jacobian import JacobianBuilder
 from .core.two_d_drawer import Line2D, Point2D, Surface2D, TwoDDrawer
 
@@ -11,6 +12,8 @@ __all__ = [
     "Cadder",
     "Constraint",
     "ConstraintKind",
+    "CreaseFoldResult",
+    "HybridInfo",
     "JacobianBuilder",
     "Line2D",
     "Point2D",
@@ -18,4 +21,5 @@ __all__ = [
     "SolveReport",
     "Surface2D",
     "TwoDDrawer",
+    "fold_creases",
 ]

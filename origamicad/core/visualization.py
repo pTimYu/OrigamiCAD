@@ -1,6 +1,7 @@
 from __future__ import annotations
 
-from typing import TYPE_CHECKING, Tuple
+from pathlib import Path
+from typing import TYPE_CHECKING, Optional, Tuple
 
 import numpy as np
 
@@ -24,8 +25,8 @@ class CadVisualizationMixin:
         equal_axis: bool = True,
         figsize: Tuple[float, float] = (8, 7),
         view: Tuple[float, float] = (25, -60),
-        save_fig: bool = False,
-        save_path: str = "model.png",
+        *,
+        save_path: Optional[str] = None,
         dpi: int = 300,
         show: bool = True,
     ) -> Tuple["Figure", "Axes3D"]:
@@ -33,8 +34,9 @@ class CadVisualizationMixin:
         Draw the 3D model using matplotlib and return ``(fig, ax)``.
 
         Args:
-            save_fig:
-                If True, save the figure to save_path at dpi.
+            save_path:
+                If given, save the figure there at ``dpi``, creating missing
+                folders.
             show:
                 If True, call plt.show(). Pass False to keep the figure open
                 for further changes, or to draw without a display; the caller
@@ -43,7 +45,7 @@ class CadVisualizationMixin:
         # Imported here so that importing origamicad does not load the
         # plotting stack.
         import matplotlib.pyplot as plt
-        from matplotlib.path import Path
+        from matplotlib.path import Path as MplPath
         from mpl_toolkits.mplot3d.art3d import Line3DCollection, Poly3DCollection
 
         fig = plt.figure(figsize=figsize)
@@ -69,7 +71,7 @@ class CadVisualizationMixin:
                 paths.append([point for loop in loops for point in loop + loop[:1]])
                 codes.append([
                     code for loop in loops
-                    for code in [Path.MOVETO] + [Path.LINETO] * (len(loop) - 1) + [Path.CLOSEPOLY]
+                    for code in [MplPath.MOVETO] + [MplPath.LINETO] * (len(loop) - 1) + [MplPath.CLOSEPOLY]
                 ])
                 if show_surface_ids:
                     ax.text(
@@ -114,7 +116,9 @@ class CadVisualizationMixin:
         ax.grid(True, alpha=0.3)
         add_line_legend(ax, set(segments))
 
-        if save_fig:
+        if save_path is not None:
+            save_path = Path(save_path).expanduser()
+            save_path.parent.mkdir(parents=True, exist_ok=True)
             fig.savefig(save_path, dpi=dpi)
 
         if show:
@@ -130,7 +134,10 @@ class CadVisualizationMixin:
         mins = coords.min(axis=0)
         maxs = coords.max(axis=0)
         centers = 0.5 * (mins + maxs)
-        radius = 0.5 * max(float(np.max(maxs - mins)), 1.0)
+        # A cube around the model's largest extent, whatever its unit. A model
+        # without extent, such as a single point, gets a cube of side 1.
+        span = float(np.max(maxs - mins))
+        radius = 0.5 * span if span > 0.0 else 0.5
 
         ax.set_xlim(centers[0] - radius, centers[0] + radius)
         ax.set_ylim(centers[1] - radius, centers[1] + radius)

@@ -61,6 +61,9 @@ def dxf_string_from_metadata(
     as solid cut lines. The total blank length is calculated to cover
     approximately 1% of the outer figure's perimeter. Inner cavity and
     hole-punch boundaries remain continuous.
+
+    A line without a kind is a side line, as in the 2D JSON format; an
+    unknown kind raises ValueError.
     """
     crease_style_spec = _parse_crease_style(crease_style)
     if not isinstance(connecting_dots, bool):
@@ -92,7 +95,11 @@ def dxf_string_from_metadata(
     for line_id, line in lines.items():
         kind = line.get("kind", "side")
         if kind not in {"valley", "mountain", "construction", "rigid", "side"}:
-            kind = "side"
+            # A cut line drawn for a misspelled crease would cut the part.
+            raise ValueError(
+                f"Line '{line_id}' has the unknown kind {kind!r}. Allowed: "
+                "valley, mountain, side, rigid, construction."
+            )
 
         if kind in {"valley", "mountain"} and not include_creases:
             continue

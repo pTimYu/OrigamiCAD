@@ -11,7 +11,7 @@ from scipy.spatial import cKDTree
 
 from ..._validation import finite, integer
 from ...core.panel_holes import cut_point_ids, hole_attachments, place_holes
-from .metadata import CreaseKind, _hex_units
+from .metadata import CreaseKind, _hex_units, checked_hex_plan
 
 if TYPE_CHECKING:
     from ...core.cadder import Cadder
@@ -57,25 +57,26 @@ class LayerStackResult:
     max_interface_error: float
 
 
-def _triangle_surface_ids(
-    model: Cadder,
-    kind: CreaseKind,
-) -> set[str]:
+def _contact_triangles(model: Cadder) -> dict[CreaseKind, set[str]]:
+    """Return the valley and the mountain triangles of a hexagon layer.
+
+    The metadata is validated first, so a bad label raises here rather than
+    as a height mismatch later.
+    """
     if not _hex_units(model):
         raise ValueError(
             "No hex-unit metadata found. Build the model with a hexagon "
             "layout function before stacking it."
         )
-    # The labels were validated when the metadata was built or loaded.
-    surface_ids = {
-        triangle["surface"]
-        for unit_data in _hex_units(model)
-        for triangle in unit_data.get("triangle_kinds", [])
-        if triangle["kind"] == kind
+    labels = checked_hex_plan(model).triangle_kinds
+    triangles = {
+        kind: {sid for sid, label in labels.items() if label == kind}
+        for kind in ("valley", "mountain")
     }
-    if not surface_ids:
-        raise ValueError(f"No {kind} triangle surfaces were found.")
-    return surface_ids
+    for kind, surface_ids in triangles.items():
+        if not surface_ids:
+            raise ValueError(f"No {kind} triangle surfaces were found.")
+    return triangles
 
 
 def _common_surface_level(
@@ -116,10 +117,16 @@ def layer_panel_levels(
 ) -> dict[CreaseKind, float]:
     """Return the common valley and mountain heights of a solved layer."""
     tolerance = finite("tolerance", tolerance, positive=True)
+    return _panel_levels(model, _contact_triangles(model), tolerance)
+
+
+def _panel_levels(
+    model: Cadder,
+    triangles: dict[CreaseKind, set[str]],
+    tolerance: float,
+) -> dict[CreaseKind, float]:
     return {
-        kind: _common_surface_level(
-            model, _triangle_surface_ids(model, kind), tolerance, kind,
-        )
+        kind: _common_surface_level(model, triangles[kind], tolerance, kind)
         for kind in ("valley", "mountain")
     }
 
@@ -149,6 +156,14 @@ def _panel_model_from_pattern(pattern: TwoDDrawer, include_holes: bool) -> Cadde
         for line_id, line in model.lines.items()
         if line["start"] in kept_points and line["end"] in kept_points
     }
+    # Keep the records of the hole punches whose points the model kept.
+    model.hole_punches = [
+        hole for hole in model.hole_punches
+        if all(
+            f"{hole['id']}_p{index}" in kept_points
+            for index in range(int(hole.get("segments", 0)))
+        )
+    ]
     return model
 
 
@@ -244,7 +259,7 @@ def _unordered_vertex_error(first: np.ndarray, second: np.ndarray) -> float:
 
 def _interface_diagnostics(
     assembly: Cadder,
-    layer_models: list[Cadder],
+    layer_triangles: list[dict[CreaseKind, set[str]]],
     lower_index: int,
     tolerance: float,
 ) -> LayerInterfaceResult:
@@ -252,14 +267,8 @@ def _interface_diagnostics(
     contact_kind: CreaseKind = (
         "mountain" if lower_index % 2 == 0 else "valley"
     )
-    lower_surface_ids = _triangle_surface_ids(
-        layer_models[lower_index],
-        contact_kind,
-    )
-    upper_surface_ids = _triangle_surface_ids(
-        layer_models[upper_index],
-        contact_kind,
-    )
+    lower_surface_ids = layer_triangles[lower_index][contact_kind]
+    upper_surface_ids = layer_triangles[upper_index][contact_kind]
 
     available_lower = set(lower_surface_ids)
     lower_coordinates = {
@@ -456,10 +465,14 @@ def stack_mixed_layers(
     if any(model.unit != model_unit for model in models[1:]):
         raise ValueError("All layer models must use the same unit.")
 
-    levels_by_model = {}
+    # Each distinct model is validated and measured once.
+    triangles_by_model, levels_by_model = {}, {}
     for model in models:
         if id(model) not in levels_by_model:
-            levels_by_model[id(model)] = layer_panel_levels(model, tolerance=tolerance)
+            triangles_by_model[id(model)] = _contact_triangles(model)
+            levels_by_model[id(model)] = _panel_levels(
+                model, triangles_by_model[id(model)], tolerance,
+            )
     panel_levels = [levels_by_model[id(model)] for model in models]
     valley_levels = [levels["valley"] for levels in panel_levels]
     layer_heights = [
@@ -540,10 +553,11 @@ def stack_mixed_layers(
                     for loop in model.surface_holes[surface_id]
                 ]
 
+    layer_triangles = [triangles_by_model[id(model)] for model in models]
     interfaces = [
         _interface_diagnostics(
             assembly,
-            models,
+            layer_triangles,
             lower_index,
             tolerance,
         )

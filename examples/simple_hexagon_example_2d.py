@@ -17,7 +17,6 @@ def main() -> None:
     pattern = hex_loops(n=2)
     pattern.print_summary()
     pattern.draw(
-        # save_fig=True,
         # save_path=f"{OUTPUT_DIR}/2D_simple_hexagon.png"
     )
 
