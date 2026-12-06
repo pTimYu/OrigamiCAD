@@ -5,7 +5,7 @@ build-backend = "setuptools.build_meta"
 [project]
 name = "origamicad"
 dynamic = ["version"]
-description = "2D crease-pattern drawing, origami kinematics, and CAD export helpers."
+description = "2D crease-pattern drawing, rigid-folding kinematics, and CAD export helpers."
 readme = "README.md"
 license = "MIT"
 license-files = ["LICENSE"]

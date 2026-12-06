@@ -1,4 +1,4 @@
-"""OrigamiCAD: small tools for 2D crease patterns and 3D origami kinematics."""
+"""OrigamiCAD: small tools for 2D crease patterns and 3D rigid-folding kinematics."""
 
 from .core.cadder import Cadder, Constraint, ConstraintKind, Point3D, SolveReport
 from .core.folding import CreaseFoldResult, HybridInfo, fold_creases

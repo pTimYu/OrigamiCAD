@@ -2,7 +2,9 @@
 
 OrigamiCAD is a small Python toolkit for drawing 2D origami crease patterns,
 solving folded 3D kinematic configurations, projecting them back to 2D, and
-exporting JSON, DXF, STL, or STEP files.
+exporting JSON, DXF, STL, or STEP files. Its kinematics are those of rigid
+folding: panels do not stretch or bend, so behavior that needs deformation,
+such as snap-through, is outside its scope.
 
 **Contents**
 
@@ -16,7 +18,6 @@ exporting JSON, DXF, STL, or STEP files.
 - [Models and coordinates](#models-and-coordinates)
 - [Cargo dimensions](#cargo-dimensions)
 - [Panel clearance](#panel-clearance)
-- [Snap-through insertion](#snap-through-insertion)
 - [Drawing](#drawing)
 - [Files](#files)
 - [Crease metadata](#crease-metadata)
@@ -96,7 +97,7 @@ them from the project root, for example:
 python -m examples.hexagon_example_2d
 python -m examples.hexagon_example_3d
 python -m examples.custom_hexagon_pattern
-python -m examples.simple_hexagon_insertion_projection_dxf
+python -m examples.simple_hexagon_projection_dxf
 ```
 
 The scripts write their files to `examples/output/`.
@@ -514,130 +515,11 @@ from origamicad.patterns.hexagon import minimum_panel_clearance
 gap, closest_pair, clipping = minimum_panel_clearance(model)
 ```
 
-## Snap-through insertion
-
-Find the snapped state of a folded pattern that is squeezed from all sides:
-
-```python
-from origamicad.patterns.hexagon import print_insertion_report, simulate_insertion
-
-result = simulate_insertion(inner_dihedral_deg=135.0, num_loops=2)
-print_insertion_report(result)
-```
-
-### Compact method (default)
-
-Two facts about rigid folds of this pattern make this fast.
-
-- **Snap lines.** Triangles stay horizontal and can only translate, and a
-  parallelogram moves its two triangles apart by its width times the cosine of
-  its fold angle. Snapping a parallelogram through 90 degrees gives it the
-  supplementary angle, so the same distance with the opposite sign. Around a
-  unit chain the six contributions must cancel, which they do when opposite
-  parallelograms of the unit are in the same state. Opposite parallelograms
-  are parallel and each is shared with the next unit, so the state runs on:
-  all parallelograms across one row of unit chains snap together.
-  `snap_lines(model)` lists these sets. The one exception is a unit whose six
-  parallelograms alternate between the two states; every line through such a
-  unit changes state there.
-- **Closed-form fold.** For any compatible choice of snapped parallelograms
-  `fold_with_snapped_panels(model, dihedral_deg, snapped)` returns the exact
-  folded coordinates without solving anything.
-
-Squeezing drives the pattern towards the fold that takes the least room, and
-every snapped parallelogram pulls two triangles together by the same amount.
-The default `method="compact"` therefore looks for the rigid fold with the
-most snapped parallelograms that closes everywhere, keeps the cargo where it
-is, and lets no panels pass through each other (`most_compact_fold`). The
-first two conditions are linear, so this is a small mixed-integer program;
-intersections are checked on the exact fold, and each one found excludes the
-panel states that cause it before the program is solved again. Two loops take
-0.1 s and a 2-2-3-4 package about 1 s.
-
-For a `hex_rectangle` pattern the cargo is the rectangle that rests on the
-vertices of the cavity in the unsnapped fold (`cargo_rectangle`; its size
-equals `calculate_cargo_size`). The vertices it rests on keep resting on the
-same face of the cargo and no other point may enter the rectangle. By default
-they may slide along that face (`cargo_contact="slide"`), which lets a wall
-shorten along the cargo so that it snaps along its whole length;
-`cargo_contact="fixed"` keeps them exactly in place, and then nothing can
-snap between two of them. `whole_lines=True` allows only complete snap lines
-and no alternating units, which shears the walls instead. A side on which the
-cavity is open is left free, so an open package needs no second half. For a
-pattern without a cavity, or when `held` is given, the held parallelograms
-keep the fold angle instead (by default those of the innermost unit chain).
-The result is an exact rigid fold, so `result.assembly` stacks it.
-
-### Pressure method
-
-`method="pressure"` follows the squeeze itself and returns where a given
-pressure leaves the structure. It is far slower, and walls snap one after
-another, so a low `pressure_max` leaves some sides unsnapped.
-
-In the pressure method the pattern is folded uniformly to `inner_dihedral_deg`. The creases of the
-held cavity panels then stay at that angle while a uniform in-plane pressure
-on the outer boundary is raised from zero. Which panels snap through 90
-degrees, at which pressure, and where they come to rest is computed, not
-prescribed. The model is a bar-and-hinge model:
-
-- triangles are rigid and horizontal; valley triangles stay at one height and
-  each mountain triangle is free to rise on its own;
-- parallelograms can stretch slightly (`panel_stiffness_ratio`, default 1000,
-  is their stiffness relative to a crease);
-- every crease that is not held is a rotational spring of stiffness
-  `hinge_stiffness` per unit length, relaxed at `rest_dihedral_deg` (flat);
-- panels closer than `contact_distance` (default 3 % of the side length)
-  repel each other, so they cannot pass through one another;
-- the load is the potential `pressure * enclosed area` of the outer boundary,
-  which pushes every boundary edge inward with the same force per length.
-
-`held` selects what is held: unit counts hold that unit chain's
-parallelograms, and panel IDs hold every crease of that panel. By default it
-is the panels bordering the cavity, or the innermost unit chain when the
-pattern has no cavity. `constraints` takes a function that receives the folded
-working model and may add any other `Cadder` constraints, which are then
-enforced exactly as well.
-
-The pressure rises until `pressure_max`. Without it, the ramp ends when no
-panel snaps while the pressure triples (`hold_factor`), or when a panel is
-strained beyond `strain_limit`. `result.snap_events` lists every snap with
-its pressure, the panels involved, and the energy released; `result.path`
-holds the pressure, energy, enclosed area, and lowest stiffness eigenvalue of
-every equilibrium. `result.model` is the state right after the last snap.
-If that state is an exact rigid folding (`rigid_compatible`), the model holds
-the exact geometry; otherwise panels are held against each other in a strained
-state, and `max_panel_strain` reports the largest strain.
-`stable_without_load` tells whether the state stays snapped when the pressure
-is removed. Stacking needs all mountain triangles at one height, so
-`result.assembly` is `None` for a strained state.
-
-Results depend on the stiffness ratio and on the contact distance, and more
-than one stable snapped state can exist for the same pressure. The simulation
-returns the state reached by raising the pressure quasi-statically from the
-uniformly folded pattern.
-
-### Open packages in the pressure method
-
-In the pressure method a pattern from `hex_rectangle` with one side open
-has no closed boundary to press on. Pass it as `model=`: it is completed with the same lattice continued
-over its 180-degree rotation, the closed ring is simulated, and the supplied
-half is returned (`result.closed_model` is the ring). A mirrored copy is
-not used because the lattice is chiral.
-
-### The underlying mechanics solver
-
-The solver behind it is generic and can be used directly:
-`origamicad.core.mechanics.MechanicalModel` combines hard constraints, elastic
-elements, and load potentials; `origamicad.core.equilibrium.ramp_load` raises
-a load through stable equilibria and across snaps;
-`origamicad.core.contact.ContactBarrier` is the panel contact energy.
-
 ## Drawing
 
-`TwoDDrawer.draw()`, `Cadder.draw()`, `draw_insertion_simulation()`, and
-`draw_insertion_stack_3d()` work alike. Each returns `(fig, ax)`, saves the
-figure when given `save_path` (creating missing folders), and opens it with
-`plt.show()`. Pass `show=False` to keep editing the figure, or to draw
+`TwoDDrawer.draw()` and `Cadder.draw()` work alike. Each returns `(fig, ax)`,
+saves the figure when given `save_path` (creating missing folders), and opens
+it with `plt.show()`. Pass `show=False` to keep editing the figure, or to draw
 without a display; the figure is then yours to close with `plt.close(fig)`.
 Matplotlib is imported only when something is drawn, so `import origamicad`
 does not load it.
@@ -709,24 +591,23 @@ Consistent shared references are valid even with `strict_unique_edges=True`.
 Conflicting fold assignments or adjacent panels raise before constraints are
 added; strict mode also rejects missing geometry. `constraint_info` reports
 `num_shared_crease_references` and `shared_crease_references`, counting
-references beyond the first owner. Local ownership is retained for cavity,
-hole-boundary, and insertion operations.
+references beyond the first owner. Local ownership is retained for cavity and
+hole-boundary operations.
 
 ### Mountain and valley labels
 
 Mountain/valley classifications come from the 2D builder's `triangle_kinds`
 and physical crease metadata. The pattern functions validate these records
-when they build a pattern. Every function that reads them later validates
-them first: `fold`, the stacking and snap-line functions,
-`most_compact_fold`, `cargo_rectangle`, `cavity_panel_ids`, and
-`simulate_insertion`. Wrong labels, for example in an edited JSON file, then
-raise `ValueError` naming the triangle or crease, rather than showing up as a
-geometric error such as panels at different heights. The check leaves the
-caller's pattern or model unchanged, and its result is cached until the
-metadata or topology changes. Kinematics and initialization read the stored
-labels directly; they do not rediscover them by searching the drawing's lines.
-Missing or conflicting triangle labels require correcting/rebuilding the 2D
-metadata. Older inline crease records with triangle labels remain supported.
+when they build a pattern. Every function that reads them later validates them
+first: `fold` and the stacking functions. Wrong labels, for example in an
+edited JSON file, then raise `ValueError` naming the triangle or crease,
+rather than showing up as a geometric error such as panels at different
+heights. The check leaves the caller's pattern or model unchanged, and its
+result is cached until the metadata or topology changes. Kinematics and
+initialization read the stored labels directly; they do not rediscover them by
+searching the drawing's lines. Missing or conflicting triangle labels require
+correcting/rebuilding the 2D metadata. Older inline crease records with
+triangle labels remain supported.
 
 ## Jacobians
 
@@ -793,6 +674,15 @@ instead of changing their arguments. Old names were removed rather than kept
 as aliases, so code written for 0.2 fails with an error instead of silently
 doing something else.
 
+0.3 covers crease patterns and rigid folding only, so the snap-through
+insertion simulation of 0.2 was removed with everything built for it:
+`simulate_insertion`, `print_insertion_report`, `draw_insertion_simulation`,
+`draw_insertion_stack_3d`, `cavity_panel_ids`, `snap_lines`,
+`fold_with_snapped_panels`, `most_compact_fold`, `cargo_rectangle`, and
+`clipping_pairs`, their result types and defaults, and the elastic solver in
+`origamicad.core.mechanics`, `equilibrium`, and `contact`.
+`calculate_cargo_size` and `minimum_panel_clearance` remain.
+
 | 0.2 | 0.3 |
 | --- | --- |
 | `p = TwoDDrawer(...)`; `draw_hex_loops(p, ...)` | `p = hex_loops(...)` |
@@ -810,7 +700,6 @@ doing something else.
 | `pattern.hex_units`, `pattern.hex_creases` | `pattern.attrs["hex_units"]`, `pattern.attrs["hex_creases"]` |
 | `solve_kinematics(...)` printed a line | `fold(..., verbose=True)` |
 | `pattern.draw(save_fig=True, save_path=p)` | `pattern.draw(save_path=p)` |
-| `path = draw_insertion_simulation(r, save_path=p)` | `fig, ax = draw_insertion_simulation(r, save_path=p)` |
 
 `get_coordinate_vector()` returned a copy; `coordinate_vector` is the model's
 own storage, so add `.copy()` where code keeps the old values. JSON files
@@ -819,10 +708,7 @@ through, such as an unknown line kind or a hole of a missing panel; that now
 raises `ValueError` naming it. 2D files gain the `format`, `dimension`, and
 `rel_tol` entries in their metadata, and 3D files a `hole_punches` entry.
 
-The drawing arguments after `figsize` (and `view`) are keyword-only, and
-`draw_insertion_simulation` and `draw_insertion_stack_3d` keep the figure
-open with `show=False`, like the other drawing functions, instead of closing
-it.
+The drawing arguments after `figsize` (and `view`) are keyword-only.
 
 0.2 accepted coordinates that were not finite, hole punches outside their
 panel, packaging holes as wide as their parallelogram's inscribed circle,
@@ -857,7 +743,7 @@ origamicad/
     two_d_drawer.py     # TwoDDrawer: 2D points, lines, surfaces, attrs, preview
     cadder.py           # Cadder: 3D coordinate array, constraints, nonlinear solve
     visualization.py    # 3D preview drawn by Cadder.draw()
-    topology.py         # panel rigidity plans, boundary loops, loop areas
+    topology.py         # panel rigidity plans
     panel_holes.py      # keeps panel holes attached without extra freedom
     jacobian.py         # analytic per-constraint and assembled Jacobians
     _evaluation.py      # solve-scoped constraint batches and sparse assembly
@@ -865,9 +751,6 @@ origamicad/
     _tangent.py         # first-order dihedral prediction for hybrid solves
     folding.py          # fold_creases(): fold any pattern by its crease angles
     clearance.py        # gaps and intersections between folded panels
-    mechanics.py        # elastic energy, load potentials, hard constraints
-    equilibrium.py      # stable equilibria, snaps, and load ramps
-    contact.py          # barrier energy that keeps panels apart
   patterns/
     hexagon/
       layout.py         # unit cells, lattice points, hex_loops, hex_rectangle
@@ -875,10 +758,6 @@ origamicad/
       kinematics.py     # fold(): hexagon constraints and solving
       cargo.py          # cargo dimensions of a folded package
       stacking.py       # layer stacks from solved models or 2D patterns
-      snap_lines.py     # snap lines and the closed-form rigid fold
-      compact_fold.py   # most compact rigid fold around a cargo
-      closure.py        # half-turn closure of a pattern open on one side
-      insertion_simulation.py  # snap-through insertion under side pressure
   io/                   # JSON, DXF, STL, and STEP export
     cad_export.py       # JSON, STL, and STEP export of 3D models
     dxf_export.py       # DXF export of 2D patterns
