@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-import math
 import re
 from collections import Counter
 from contextlib import contextmanager
@@ -22,18 +21,9 @@ class _Cell(NamedTuple):
 
 @contextmanager
 def _building(pattern: TwoDDrawer):
-    """Index one append-only layout operation; nested operations reuse it.
-
-    The operation is all or nothing: if it raises, the pattern is left as it
-    was before.
-    """
-    with pattern._all_or_nothing():
-        # Subclasses may override builders to mutate existing topology.
-        if type(pattern) is not TwoDDrawer:
-            yield
-            return
-        with pattern._index_geometry():
-            yield
+    """One layout operation: indexed and all or nothing, as a batch."""
+    with pattern.batch():
+        yield
 
 
 def _coordinate(name: str, value) -> Coordinate:
@@ -124,7 +114,7 @@ def _draw_unit_cell(
             mid_ids[i], side_ids[2 * i], side_ids[2 * i + 1],
             surface_id=f"tri_{count}_{i}",
         ))
-        parallelogram_ids.append(pattern.add_parallelogram(
+        parallelogram_ids.append(pattern.add_quadrilateral(
             mid_ids[i], mid_ids[(i + 1) % 6],
             side_ids[(2 * i + 2) % 12], side_ids[2 * i + 1],
             surface_id=f"quad_{count}_{i}",
@@ -299,21 +289,7 @@ def _rotate_packaging_to_horizon(
     cavity_center: Coordinate,
 ) -> None:
     """Rotate the generated packaging clockwise to level its cavity."""
-    angle = math.radians(-10.8934)
-    cosine = math.cos(angle)
-    sine = math.sin(angle)
-    center_x, center_y = cavity_center
-
-    # The append-only layout indexes describe the coordinates before rotation.
-    # Later lookups in an enclosing layout context must see the moved points.
-    # Holes are placed in their panels' frames, so they turn with them.
-    pattern._point_index = None
-    pattern._line_grid = None
-    for point in pattern.points.values():
-        relative_x = point.x - center_x
-        relative_y = point.y - center_y
-        point.x = center_x + cosine * relative_x - sine * relative_y
-        point.y = center_y + sine * relative_x + cosine * relative_y
+    pattern.transform(rotation=-10.8934, center=cavity_center)
 
 
 def hex_rectangle(
@@ -463,57 +439,6 @@ def hex_rectangle(
     return pattern
 
 
-def _remove_loop_panels(pattern: TwoDDrawer, surface_ids: set[SurfaceID]) -> None:
-    """Cut out panels, keeping exposed edges and discarding unused geometry."""
-    removed_edges: set[tuple[str, str]] = set()
-    for surface_id in surface_ids:
-        surface = pattern.surfaces.pop(surface_id)
-        vertices = surface.vertices
-        removed_edges.update(
-            tuple(sorted((start, end)))
-            for start, end in zip(vertices, vertices[1:] + vertices[:1])
-        )
-        if pattern._geometry_indexes is not None:
-            pattern._geometry_indexes[1].pop(tuple(sorted(vertices)), None)
-
-    edge_counts = Counter(
-        tuple(sorted((start, end)))
-        for surface in pattern.surfaces.values()
-        for start, end in zip(
-            surface.vertices, surface.vertices[1:] + surface.vertices[:1]
-        )
-    )
-    for line_id, line in list(pattern.lines.items()):
-        edge = tuple(sorted((line.start, line.end)))
-        if edge not in removed_edges:
-            continue
-        if edge_counts[edge] == 0:
-            del pattern.lines[line_id]
-            if pattern._geometry_indexes is not None:
-                pattern._geometry_indexes[0].pop(edge, None)
-        elif edge_counts[edge] == 1:
-            # A crease with material on only one side is now a cut boundary.
-            line.kind = "side"
-
-    used_points = {
-        point_id
-        for surface in pattern.surfaces.values()
-        for point_id in surface.vertices
-    }
-    used_points.update(
-        point_id
-        for line in pattern.lines.values()
-        for point_id in (line.start, line.end)
-    )
-    removed_points = set(pattern.points) - used_points
-    if removed_points:
-        # Point buckets and insertion ordinals describe append-only geometry.
-        # A surrounding layout can still add points after this cavity cut.
-        pattern._point_index = None
-    for point_id in removed_points:
-        del pattern.points[point_id]
-
-
 def hex_loops(
     n: int = 2,
     start_point: Coordinate = (0.0, 0.0),
@@ -625,7 +550,7 @@ def hex_loops(
                 quad for triangle, quad in hexagon_structure(pattern).creases.values()
                 if triangle in cavity_surfaces
             )
-            _remove_loop_panels(pattern, cavity_surfaces)
+            pattern.remove_surfaces(cavity_surfaces)
 
         if outer_hole_diameter:
             for surface_id in outer_quad_ids:

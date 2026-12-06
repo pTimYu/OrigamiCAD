@@ -18,6 +18,7 @@ import numpy as np
 
 from .._json import json_ready, write_json
 from .._validation import finite
+from ..core.triangulation import panel_triangles
 from ._units import length_unit, mm_per_unit
 
 # A hole's outline: the keys of its corners and their coordinates. Corners
@@ -89,6 +90,8 @@ def model_to_dict(model) -> dict:
     }
     if flat:
         data["flat_points"] = flat
+    if model.layers:
+        data["layers"] = [list(layer) for layer in model.layers]
     if model.attrs:
         data["attrs"] = json_ready(model.attrs, "attrs")
 
@@ -113,8 +116,9 @@ def save_stl(
 ) -> Path:
     """Write an ASCII STL surface mesh or a collection of solid panels.
 
-    The whole file is made first, so a panel that cannot be meshed raises
-    and leaves an existing file as it was.
+    Panels may be concave, and hole punches stay open, with walls around
+    them in thick panels. The whole file is made first, so a panel that
+    cannot be meshed raises and leaves an existing file as it was.
     """
     path = Path(filename)
     name = _safe_name(solid_name)
@@ -149,10 +153,11 @@ def save_step(
 
     By default, zero-thickness exports join panels with shared model edges
     into surface shells and merge adjacent coplanar panels into single faces.
-    Set ``separate_layer_parts=True`` for a stacked model whose surface IDs
-    use the ``layer_<index>::<surface_id>`` convention.  The resulting STEP
-    file contains one product definition per layer, with individual panel
-    faces, allowing Abaqus/CAE to import the layers as separate parts.
+    Set ``separate_layer_parts=True`` for a stacked model: the STEP file
+    then contains one product definition per layer of ``model.layers``,
+    with individual panel faces, so that Abaqus/CAE imports the layers as
+    separate parts. A stacked model saved before it kept its layers names
+    its panels and points ``layer_<index>::<id>`` instead.
     Hole punches become inner face boundaries of zero-thickness surfaces,
     polygons with 32 corners on each hole's circle.
     """
@@ -346,7 +351,34 @@ def _panel_geometry(
 def _layer_part_groups(
     model,
 ) -> list[tuple[str, list[PanelGeometry]]]:
-    """Group stacked panel polygons into zero-based, contiguous layer parts."""
+    """Group stacked panel polygons into one part per layer.
+
+    The layers are ``model.layers``. Panel faces are named without their
+    ``layer_<index>::`` prefix.
+    """
+    layers = getattr(model, "layers", None)
+    if layers:
+        panels = {geometry[0]: geometry for geometry in _panel_geometry(model)}
+        listed = [surface_id for layer in layers for surface_id in layer]
+        if len(listed) != len(set(listed)) or set(listed) != set(panels):
+            raise ValueError(
+                "separate_layer_parts requires every panel in exactly one of model.layers."
+            )
+        groups = []
+        for index, layer in enumerate(layers):
+            prefix = f"layer_{index}::"
+            groups.append((f"Layer_{index + 1}", [
+                (surface_id.removeprefix(prefix), *panels[surface_id][1:])
+                for surface_id in layer
+            ]))
+        return groups
+    return _layer_part_groups_by_name(model)
+
+
+def _layer_part_groups_by_name(
+    model,
+) -> list[tuple[str, list[PanelGeometry]]]:
+    """Group stacked panel polygons by their ``layer_<index>::`` names."""
     groups: dict[int, list[PanelGeometry]] = {}
     layer_pattern = re.compile(r"^layer_(\d+)::(.+)$")
 
@@ -853,41 +885,28 @@ def _mesh_triangles(model, thickness: float) -> list[np.ndarray]:
     thickness = finite("thickness", thickness, nonnegative=True)
     triangles = []
 
-    for _, _, polygon, _ in _panel_geometry(model):
+    for surface_id, _, polygon, hole_loops in _panel_geometry(model):
+        rings = [ring for _, ring in hole_loops]
+        faces = panel_triangles(surface_id, polygon, rings)
         if thickness == 0.0:
-            triangles.extend(_triangulate_fan(polygon))
+            triangles.extend(faces)
             continue
 
         normal = _polygon_normal(polygon)
         half = 0.5 * thickness
-        top = polygon + half * normal
-        bottom = polygon - half * normal
-        triangles.extend(_triangulate_fan(top))
-        triangles.extend(
-            triangle[[0, 2, 1]]
-            for triangle in _triangulate_fan(bottom)
-        )
-
-        for index in range(len(polygon)):
-            next_index = (index + 1) % len(polygon)
-            triangles.append(
-                np.array(
-                    [bottom[index], bottom[next_index], top[next_index]]
-                )
-            )
-            triangles.append(
-                np.array([bottom[index], top[next_index], top[index]])
-            )
+        triangles.extend(faces + half * normal)
+        triangles.extend((faces - half * normal)[:, [0, 2, 1]])
+        # The outline turns counterclockwise about the normal and the walls
+        # face away from the material; around a hole that is into the hole,
+        # so its ring is walked the other way.
+        for loop in (polygon, *(ring[::-1] for ring in rings)):
+            top, bottom = loop + half * normal, loop - half * normal
+            for index in range(len(loop)):
+                following = (index + 1) % len(loop)
+                triangles.append(np.array([bottom[index], bottom[following], top[following]]))
+                triangles.append(np.array([bottom[index], top[following], top[index]]))
 
     return triangles
-
-
-def _triangulate_fan(polygon: np.ndarray) -> list[np.ndarray]:
-    """Triangulate a convex panel while preserving its vertex orientation."""
-    return [
-        np.array([polygon[0], polygon[index], polygon[index + 1]])
-        for index in range(1, len(polygon) - 1)
-    ]
 
 
 def _polygon_normal(polygon: np.ndarray) -> np.ndarray:

@@ -6,6 +6,8 @@ from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
 
+from .triangulation import panel_triangles
+
 if TYPE_CHECKING:
     from .cadder import Cadder
 
@@ -18,6 +20,15 @@ class PanelClearance(NamedTuple):
     gap: float
     closest_pair: tuple[str, str] | None
     clipping: bool
+
+
+def _cross(a, b) -> np.ndarray:
+    """The cross product of two 3-vectors, without np.cross's overhead."""
+    return np.array((
+        a[1] * b[2] - a[2] * b[1],
+        a[2] * b[0] - a[0] * b[2],
+        a[0] * b[1] - a[1] * b[0],
+    ))
 
 
 def _point_segment_distance(point, start, end) -> float:
@@ -99,7 +110,7 @@ def _segment_triangle_intersections(start, end, a, b, c, tolerance=1e-10):
     """Return (inclusive contact, proper intersection) from one Möller-Trumbore test."""
     direction = end - start
     ab, ac = b - a, c - a
-    cross_direction = np.cross(direction, ac)
+    cross_direction = _cross(direction, ac)
     determinant = float(np.dot(ab, cross_direction))
     if abs(determinant) <= tolerance:
         return False, False
@@ -107,7 +118,7 @@ def _segment_triangle_intersections(start, end, a, b, c, tolerance=1e-10):
     inverse = 1.0 / determinant
     origin_offset = start - a
     u = float(np.dot(origin_offset, cross_direction) * inverse)
-    cross_offset = np.cross(origin_offset, ab)
+    cross_offset = _cross(origin_offset, ab)
     v = float(np.dot(direction, cross_offset) * inverse)
     t = float(np.dot(ac, cross_offset) * inverse)
 
@@ -151,12 +162,43 @@ def _triangle_distance(first, second) -> tuple[float, bool]:
 
 
 def _surface_triangles(model: Cadder, surface_id: str) -> list[np.ndarray]:
-    """Fan-triangulate one panel."""
-    vertices = np.array(
-        [model.point_array(pid) for pid in model._surface_vertices(surface_id)],
-        dtype=float,
+    """The triangles of one panel, concave or not, without its holes."""
+    return list(panel_triangles(
+        surface_id, model._corners(surface_id), model._hole_outlines(surface_id),
+    ))
+
+
+def _box_distances(lower_a, upper_a, lower_b, upper_b) -> np.ndarray:
+    """Distances between every box of one set and every box of another."""
+    separation = np.maximum(
+        0.0,
+        np.maximum(lower_a[:, None, :] - upper_b[None, :, :], lower_b[None, :, :] - upper_a[:, None, :]),
     )
-    return [vertices[[0, index, index + 1]] for index in range(1, len(vertices) - 1)]
+    return np.sqrt(np.sum(separation * separation, axis=-1))
+
+
+def _pair_clearance(first, second, limit: float) -> tuple[float, bool]:
+    """The gap between two panels' triangles, up to ``limit``, and whether any cross.
+
+    ``first`` and ``second`` are (triangles, lower corners, upper corners).
+    Triangle pairs are tested nearest box first. A pair whose boxes are
+    farther apart than the best gap found, or than ``limit``, can neither
+    improve the gap nor cross, so the tests stop there; crossing pairs
+    have touching boxes and come first. The gap is infinite when no pair
+    is within ``limit``.
+    """
+    triangles_a, lower_a, upper_a = first
+    triangles_b, lower_b, upper_b = second
+    boxes = _box_distances(lower_a, upper_a, lower_b, upper_b)
+    best, clipping = float("inf"), False
+    for flat in np.argsort(boxes, axis=None, kind="stable"):
+        if boxes.flat[flat] > min(best, limit):
+            break
+        index_a, index_b = divmod(int(flat), boxes.shape[1])
+        gap, proper = _triangle_distance(triangles_a[index_a], triangles_b[index_b])
+        best = min(best, gap)
+        clipping = clipping or proper
+    return best, clipping
 
 
 def minimum_panel_clearance(model: Cadder) -> PanelClearance:
@@ -166,6 +208,7 @@ def minimum_panel_clearance(model: Cadder) -> PanelClearance:
     are excluded because their edge contact is intentional.  Panels sharing
     only one vertex are still tested for transverse intersection; their
     permanent point contact is omitted only from the minimum-gap statistic.
+    Panels may be concave, and their holes are open.
 
     Returns a :class:`PanelClearance` with ``gap``, ``closest_pair`` (two
     surface IDs, or None), and ``clipping``. It also unpacks as
@@ -173,9 +216,10 @@ def minimum_panel_clearance(model: Cadder) -> PanelClearance:
     """
     surface_ids = list(model.surfaces)
     vertices = [set(model._surface_vertices(sid)) for sid in surface_ids]
-    triangles = [_surface_triangles(model, sid) for sid in surface_ids]
-    lower = np.array([np.min(np.vstack(parts), axis=0) for parts in triangles])
-    upper = np.array([np.max(np.vstack(parts), axis=0) for parts in triangles])
+    triangles = [np.asarray(_surface_triangles(model, sid)) for sid in surface_ids]
+    pieces = [(parts, parts.min(axis=1), parts.max(axis=1)) for parts in triangles]
+    lower = np.array([parts.min(axis=(0, 1)) for parts in triangles])
+    upper = np.array([parts.max(axis=(0, 1)) for parts in triangles])
 
     minimum_gap = float("inf")
     closest_pair: tuple[str, str] | None = None
@@ -197,12 +241,11 @@ def minimum_panel_clearance(model: Cadder) -> PanelClearance:
             common_vertices = vertices[first] & vertices[second]
             if len(common_vertices) >= 2:
                 continue
-            pair_gap = float("inf")
-            for first_triangle in triangles[first]:
-                for second_triangle in triangles[second]:
-                    gap, proper = _triangle_distance(first_triangle, second_triangle)
-                    pair_gap = min(pair_gap, gap)
-                    clipping = clipping or proper
+            # Panels that share a corner touch there, so only crossing counts.
+            pair_gap, proper = _pair_clearance(
+                pieces[first], pieces[second], 0.0 if common_vertices else minimum_gap,
+            )
+            clipping = clipping or proper
             if not common_vertices and pair_gap < minimum_gap:
                 minimum_gap = pair_gap
                 closest_pair = (surface_ids[first], surface_ids[second])

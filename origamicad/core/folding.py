@@ -46,12 +46,17 @@ class KinematicsAnalysis:
 
 @dataclass(frozen=True)
 class CreaseFoldResult:
-    """Folded model and solver diagnostics from :func:`fold_creases`."""
+    """Folded model and solver diagnostics from :func:`fold_creases`.
+
+    ``against_labels`` lists the creases, driven or not, that ended up folded
+    to the other side than their mountain/valley labels say.
+    """
 
     model: Cadder
     report: SolveReport
     creases: dict[str, str]
     hybrid: HybridInfo
+    against_labels: tuple[str, ...] = ()
 
 
 # Folding changes the data of these constraints in place (new targets and
@@ -96,6 +101,85 @@ def _current_dihedrals(model: Cadder, constraint_ids, coordinates) -> np.ndarray
     signs = np.array([c.data["sign"] for c in constraints], dtype=float)
     increments = (residual + targets + np.pi) % (2.0 * np.pi) - np.pi
     return np.pi - signs * increments
+
+
+def _keep_flat_points(model: Cadder) -> None:
+    """Record where the points of a model that lies flat lie in the pattern.
+
+    Only points without flat coordinates get them, so that a model folded
+    from flat can later be measured from the flat state.
+    """
+    if model._is_flat():
+        missing = {
+            pid: (float(x), float(y))
+            for pid, (x, y, _) in zip(model.point_ids, model.coordinates)
+            if pid not in model.flat_points
+        }
+        if missing:
+            model.flat_points = {**model.flat_points, **missing}
+
+
+def _creases_against_labels(model: Cadder) -> tuple[str, ...]:
+    """The creases folded to the other side than their labels say.
+
+    A crease whose flat layout is unknown is left out.
+    """
+    flat_now = model._is_flat()
+    against = []
+    for line_id, (start, end, kind, (first, second)) in model._hinge_lines(
+        ("valley", "mountain")
+    ).items():
+        left = model._far_vertex(first, start, end)
+        right = model._far_vertex(second, start, end)
+        if not flat_now and not all(pid in model.flat_points for pid in (start, end, left)):
+            continue
+        start, end = model._orient_flat_crease(start, end, left, flat_now)
+        increment = model._wrap_to_pi(model.signed_dihedral_angle(start, end, left, right) - np.pi)
+        if (1.0 if kind == "valley" else -1.0) * increment < -1e-6:
+            against.append(line_id)
+    return tuple(against)
+
+
+def _tangent_path(model, schedule, start, driven, nudged, **options):
+    """Tangent prediction along ``schedule``, one row of angles per step.
+
+    ``nudged`` lists creases that are not driven and lie flat. Their first
+    step also folds each of them toward its label, as far as the driven
+    creases go on average, so that the fold leaves the flat state on the
+    branch the labels choose; then they turn freely again. Return the last
+    coordinates, the completed steps, the LSMR iterations, and the failure
+    reason or None.
+    """
+    x, completed, iterations = start, 0, 0
+    step = float(np.mean(schedule[0] - schedule[1])) if len(schedule) > 1 else 0.0
+    if nudged and step > 0.0:
+        existing = set(model.constraints)
+        nudge_ids = [
+            cid for cid in model.add_crease_constraints(nudged).values() if cid not in existing
+        ]
+        try:
+            angles = np.column_stack((
+                schedule[:2], np.tile([[np.pi], [np.pi - step]], (1, len(nudge_ids))),
+            ))
+            prediction = predict_dihedral_tangent(
+                model, angles, X0=x, constraint_ids=[*driven, *nudge_ids], **options,
+            )
+        finally:
+            for cid in nudge_ids:
+                del model.constraints[cid]
+        iterations += prediction.linear_iterations
+        if not prediction.success:
+            return prediction.x, 0, iterations, prediction.failure_reason
+        x, completed, schedule = prediction.x, 1, schedule[1:]
+    if len(schedule) > 1:
+        prediction = predict_dihedral_tangent(
+            model, schedule, X0=x, constraint_ids=driven, **options,
+        )
+        x = prediction.x
+        completed += prediction.completed_steps
+        iterations += prediction.linear_iterations
+        return x, completed, iterations, prediction.failure_reason
+    return x, completed, iterations, None
 
 
 def _set_frame(model: Cadder, panel: str) -> None:
@@ -191,8 +275,18 @@ def fold_creases(
     ``X0`` (by default the current coordinates); from a flat model, give a
     folded ``X0``. The targets must suit each other, as the angles of one
     rigid fold do; otherwise the solve ends in a least-squares compromise,
-    which ``result.report.max_abs_residual`` shows. Starting exactly flat
-    is a branch point: drive every crease, so the labels choose the branch.
+    which ``result.report.feasible`` and ``max_abs_residual`` show.
+
+    Starting exactly flat is a branch point: driving some creases can fold
+    the others against their labels, as when a straight crease line folds
+    alone. ``result.against_labels`` lists such creases. When a fold from
+    flat that drives some creases ends with any, it is done again with the
+    creases left out nudged toward their labels in the first step, and the
+    result with fewer creases against their labels is kept. Driving every
+    crease leaves the choice to the labels from the start.
+
+    A model that lies flat gets :attr:`Cadder.flat_points` for the points
+    without them, so the folded model can be measured from the flat state.
     Holes move with their panels. ``tol``, ``max_nfev``, ``x_scale``,
     and ``linear_solver`` are passed to :meth:`Cadder.solve`.
     """
@@ -217,6 +311,8 @@ def fold_creases(
         raise ValueError("The model has no panels.")
 
     model = _working_copy(model)
+    flat_start = model._is_flat()
+    _keep_flat_points(model)
     model.add_panel_rigidity_constraints_from_surfaces()
     model.add_panel_flatness_constraints()
     creases = model.add_crease_constraints(line_ids)
@@ -246,54 +342,74 @@ def fold_creases(
         np.asarray(X0, dtype=float).copy() if X0 is not None
         else model.coordinate_vector.copy()
     )
-    hybrid = {
-        "requested_steps": int(steps), "completed_steps": 0,
-        "refinement_nfev": 0, "linear_iterations": 0, "fallback_reason": None,
-    }
-    guess = None
-    if steps:
-        start_dihedrals = _current_dihedrals(model, driven, start)
-        if np.any(start_dihedrals > np.pi + 1e-9):
-            hybrid["fallback_reason"] = (
-                "Some creases start folded against their mountain/valley "
-                "labels, so tangent prediction was skipped."
-            )
-        else:
-            start_dihedrals = np.minimum(start_dihedrals, np.pi)
-            try:
-                for cid, target in zip(driven, signs * (np.pi - start_dihedrals)):
-                    model.constraints[cid].data["target_increment"] = float(target)
-                prediction = predict_dihedral_tangent(
-                    model, np.linspace(start_dihedrals, final, int(steps) + 1),
-                    X0=start, constraint_ids=driven, linear_tol=1e-10, maxiter=5000,
-                    x_scale=x_scale, linear_solver=linear_solver,
-                )
-                hybrid["completed_steps"] = prediction.completed_steps
-                hybrid["linear_iterations"] = prediction.linear_iterations
-                if prediction.success:
-                    guess = prediction.x
-                else:
-                    hybrid["fallback_reason"] = prediction.failure_reason
-            finally:
-                for cid, target in zip(driven, final_targets):
-                    model.constraints[cid].data["target_increment"] = float(target)
-    for cid, target in zip(driven, final_targets):
-        model.constraints[cid].data["target_increment"] = float(target)
 
-    report = model.solve(
-        X0=start if guess is None else guess,
-        update_model=True, max_nfev=max_nfev, tol=tol, compute_rank=False,
-        x_scale=x_scale, linear_solver=linear_solver,
-    )
-    hybrid["refinement_nfev"] = report.nfev
+    def attempt(nudged):
+        """Predict, refine, and return the report and the hybrid record."""
+        hybrid = {
+            "requested_steps": int(steps), "completed_steps": 0,
+            "refinement_nfev": 0, "linear_iterations": 0, "fallback_reason": None,
+        }
+        guess = None
+        if steps:
+            start_dihedrals = _current_dihedrals(model, driven, start)
+            if np.any(start_dihedrals > np.pi + 1e-9):
+                hybrid["fallback_reason"] = (
+                    "Some creases start folded against their mountain/valley "
+                    "labels, so tangent prediction was skipped."
+                )
+            else:
+                start_dihedrals = np.minimum(start_dihedrals, np.pi)
+                try:
+                    for cid, target in zip(driven, signs * (np.pi - start_dihedrals)):
+                        model.constraints[cid].data["target_increment"] = float(target)
+                    x, completed, iterations, failure = _tangent_path(
+                        model, np.linspace(start_dihedrals, final, int(steps) + 1),
+                        start, driven, nudged, linear_tol=1e-10, maxiter=5000,
+                        x_scale=x_scale, linear_solver=linear_solver,
+                    )
+                    hybrid["completed_steps"] = completed
+                    hybrid["linear_iterations"] = iterations
+                    if failure is None:
+                        guess = x
+                    else:
+                        hybrid["fallback_reason"] = failure
+                finally:
+                    for cid, target in zip(driven, final_targets):
+                        model.constraints[cid].data["target_increment"] = float(target)
+        for cid, target in zip(driven, final_targets):
+            model.constraints[cid].data["target_increment"] = float(target)
+
+        report = model.solve(
+            X0=start if guess is None else guess,
+            update_model=True, max_nfev=max_nfev, tol=tol, compute_rank=False,
+            x_scale=x_scale, linear_solver=linear_solver,
+        )
+        hybrid["refinement_nfev"] = report.nfev
+        return report, hybrid
+
+    report, hybrid = attempt(())
+    against = _creases_against_labels(model)
+    free = [lid for lid in model._hinge_lines(("valley", "mountain")) if lid not in creases]
+    if against and steps and flat_start and X0 is None and free:
+        # The fold left the flat state on a branch the labels do not choose:
+        # fold again with the free creases nudged toward their labels.
+        first = model.coordinate_vector.copy(), report, hybrid, against
+        model.coordinate_vector = start
+        report, hybrid = attempt(free)
+        against = _creases_against_labels(model)
+        if len(against) >= len(first[3]):
+            model.coordinate_vector = first[0]
+            _, report, hybrid, against = first
     if verbose:
         print(
             f"[fold_creases] {len(driven)} creases, "
-            f"max_residual={report.max_abs_residual:.3e}, success={report.success}"
+            f"max_residual={report.max_abs_residual:.3e}, success={report.success}, "
+            f"feasible={report.feasible}"
         )
 
     return CreaseFoldResult(
         model=model, report=report, creases=creases, hybrid=HybridInfo(**hybrid),
+        against_labels=against,
     )
 
 

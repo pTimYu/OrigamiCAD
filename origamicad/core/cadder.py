@@ -15,7 +15,7 @@ from scipy.sparse import csr_matrix
 from .._json import read_json
 from .._units import length_unit
 from ._direct import solve_direct
-from ._evaluation import AXIS_INDEX, CompiledConstraints
+from ._evaluation import AXIS_INDEX, CompiledConstraints, reference_length
 from .holes import (
     HOLE_SEGMENTS,
     Hole,
@@ -37,6 +37,7 @@ from .two_d_drawer import (
     _loaded_attrs,
     _loaded_coordinates,
     _loaded_flat_points,
+    _loaded_layers,
     _loaded_info,
     _loaded_line,
     _loaded_table,
@@ -141,7 +142,14 @@ class Constraint:
 
 @dataclass
 class SolveReport:
-    """Solver outcome; rank and mobility are -1 when not computed."""
+    """Solver outcome; rank and mobility are -1 when not computed.
+
+    ``success`` says that the optimizer stopped normally, ``feasible`` that
+    every constraint holds: the largest dimensionless residual is within the
+    solve's ``feasibility_tol``. Targets that cannot all hold, such as crease
+    angles of no rigid fold, end in a least-squares compromise that succeeds
+    but is not feasible.
+    """
 
     success: bool
     message: str
@@ -152,13 +160,14 @@ class SolveReport:
     rank: int
     mobility: int
     x: np.ndarray
+    feasible: bool = False
 
 # Top-level entries of the 3D JSON format. Files written before holes
 # belonged to panels also have "hole_punches" and "surface_holes", which the
 # readers turn into panel holes, and files written before "attrs" had its own
 # entry keep the entries of attrs at the top level, where they are read from.
 MODEL_JSON_KEYS = frozenset({
-    "metadata", "points", "lines", "surfaces", "flat_points", "attrs",
+    "metadata", "points", "lines", "surfaces", "flat_points", "layers", "attrs",
     "hole_punches", "surface_holes",
 })
 
@@ -188,6 +197,8 @@ class Cadder(CadVisualizationMixin):
         # Where the points lie in the flat pattern, (x, y) by point ID: the
         # state crease angles are measured from. Folding never changes them.
         self.flat_points: dict[str, tuple[float, float]] = {}
+        # The panel IDs of each layer of a stacked model, bottom to top.
+        self.layers: list[list[str]] = []
         self.constraints: Dict[str, Constraint] = {}
         # Data of the pattern family that made this model, such as the
         # hexagon unit cells. It travels with the model through conversions,
@@ -297,6 +308,7 @@ class Cadder(CadVisualizationMixin):
             model._select_points(
                 pid for pid in model.point_ids if pid not in ring_points or pid in used
             )
+        model.layers = _loaded_layers(metadata, model.surfaces)
         model.attrs = _loaded_attrs(metadata, MODEL_JSON_KEYS)
 
         return model
@@ -1035,16 +1047,23 @@ class Cadder(CadVisualizationMixin):
         return hinge_lines(self, kinds)
 
     def _far_vertex(self, surface_id: str, start: str, end: str) -> str:
-        """The vertex of a panel farthest from the line through one of its edges."""
+        """The vertex of a panel farthest from the line through one of its edges.
+
+        Of corners equally far, as the two of a parallelogram are, the first
+        in the panel's order is chosen, so the choice does not depend on
+        rounding, or on the unit.
+        """
         a, b = self.point_array(start), self.point_array(end)
         direction = (b - a) / np.linalg.norm(b - a)
-
-        def distance(pid):
-            return float(np.linalg.norm(np.cross(direction, self.point_array(pid) - a)))
-
-        return max(
-            (pid for pid in self._surface_vertices(surface_id) if pid not in (start, end)),
-            key=distance,
+        candidates = [pid for pid in self._surface_vertices(surface_id) if pid not in (start, end)]
+        distances = [
+            float(np.linalg.norm(np.cross(direction, self.point_array(pid) - a)))
+            for pid in candidates
+        ]
+        farthest = max(distances)
+        return next(
+            pid for pid, distance in zip(candidates, distances)
+            if distance >= farthest * (1.0 - 1e-9)
         )
 
     def _is_flat(self, tol: float = 1e-9) -> bool:
@@ -1059,9 +1078,24 @@ class Cadder(CadVisualizationMixin):
     # Residual evaluation
     # ------------------------------------------------------------
 
+    @property
+    def reference_length(self) -> float:
+        """The length coordinate residuals are measured in.
+
+        The mean reference length of the bar constraints, else the model's
+        largest extent, else 1.
+        """
+        return reference_length(self)
+
     def residual_vector(self, X: Optional[np.ndarray] = None) -> np.ndarray:
         """
         Evaluate all scalar constraint residuals.
+
+        Residuals are dimensionless, so that one tolerance suits every
+        pattern, in any unit: a bar's is the relative change of its length,
+        a fixed coordinate's, horizontal surface's, or surface height's is
+        an offset divided by :attr:`reference_length`, and a dihedral's is
+        in radians.
 
         If X is provided, residuals are evaluated directly from its coordinates
         without modifying the model. During solve(), indexed constraint batches
@@ -1131,6 +1165,7 @@ class Cadder(CadVisualizationMixin):
         compute_rank: bool = False,
         x_scale: float | np.ndarray | Literal["jac"] = "jac",
         linear_solver: Literal["direct", "lsmr"] = "direct",
+        feasibility_tol: float = 1e-6,
     ) -> SolveReport:
         """
         Solve the nonlinear constraint system ``residual_vector(X) = 0``.
@@ -1166,6 +1201,9 @@ class Cadder(CadVisualizationMixin):
                 an iterative inner solve. If a factorization fails, the solve
                 restarts with "lsmr". "lsmr" uses SciPy's trust-region solver
                 with LSMR settings atol=btol=1e-10 and maxiter=5000.
+            feasibility_tol:
+                The largest dimensionless residual, see :meth:`residual_vector`,
+                for which ``report.feasible`` is true.
 
         Returns:
             SolveReport
@@ -1214,16 +1252,18 @@ class Cadder(CadVisualizationMixin):
         if update_model:
             self.coordinate_vector = result.x
 
+        max_abs_residual = float(np.max(np.abs(residuals))) if residuals.size else 0.0
         return SolveReport(
             success=bool(result.success),
             message=str(result.message),
             nfev=int(result.nfev),
             cost=float(result.cost),
             residual_norm=float(np.linalg.norm(residuals)),
-            max_abs_residual=float(np.max(np.abs(residuals))) if residuals.size else 0.0,
+            max_abs_residual=max_abs_residual,
             rank=rank,
             mobility=mobility,
             x=result.x.copy(),
+            feasible=max_abs_residual <= feasibility_tol,
         )
 
     def print_solve_report(self, report: SolveReport) -> None:
@@ -1238,6 +1278,7 @@ class Cadder(CadVisualizationMixin):
         print(f"Cost:               {report.cost}")
         print(f"Residual norm:      {report.residual_norm}")
         print(f"Max abs residual:   {report.max_abs_residual}")
+        print(f"Feasible:           {report.feasible}")
         if report.rank == -1 and report.mobility == -1:
             print("Jacobian rank:      not computed")
             print("Mobility:           not computed")
@@ -1285,8 +1326,8 @@ class Cadder(CadVisualizationMixin):
 
         Zero-thickness panels share edges in connected shells, with adjacent
         coplanar panels merged into one face.
-        Use ``separate_layer_parts=True`` on a model returned by
-        ``stack_layers`` to create one importable STEP part per layer and
+        Use ``separate_layer_parts=True`` on a stacked model, one with
+        :attr:`layers`, to create one importable STEP part per layer and
         retain the individual panel faces.
         """
         from ..io.cad_export import save_step

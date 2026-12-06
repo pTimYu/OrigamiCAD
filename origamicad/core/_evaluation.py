@@ -26,6 +26,22 @@ def _wrap(angle):
     return (angle + np.pi) % (2.0 * np.pi) - np.pi
 
 
+def reference_length(model) -> float:
+    """The length that coordinate residuals are measured in.
+
+    It is the mean reference length of the model's bar constraints, else the
+    model's largest extent, else 1. Residuals divided by it, like the
+    relative changes of bar lengths and the radians of dihedral angles, do
+    not depend on the unit or the size of the pattern.
+    """
+    lengths = [c.data["length"] for c in model.constraints.values() if c.kind == "bar_length"]
+    if lengths:
+        return float(np.mean(lengths))
+    xyz = model.coordinates
+    extent = float(np.max(np.ptp(xyz, axis=0))) if len(xyz) else 0.0
+    return extent if extent > 0.0 else 1.0
+
+
 class CompiledConstraints:
     """Compile point indices and sparse assembly once for a solver invocation.
 
@@ -37,10 +53,14 @@ class CompiledConstraints:
 
     Rows follow the order of ``constraints`` (the model's own by default).
     Every constraint kind is evaluated as one array operation per kind.
+    Residuals are dimensionless: a bar's is the relative change of its
+    length, a coordinate residual is divided by :func:`reference_length`,
+    and a dihedral residual is in radians.
     """
 
     def __init__(self, model, constraints=None):
         self.model = model
+        self.length = reference_length(model)
         self.point_ids = model.point_ids
         point_index = {pid: i for i, pid in enumerate(self.point_ids)}
         self.n_vars = 3 * len(self.point_ids)
@@ -139,12 +159,12 @@ class CompiledConstraints:
         for kind, group in self.groups.items():
             indices = group["indices"]
             if kind == "fixed":
-                value = X[indices[:, 0]] - group["target"]
+                value = (X[indices[:, 0]] - group["target"]) / self.length
             elif kind == "horizontal":
-                value = X[indices[:, 1]] - X[indices[:, 0]]
+                value = (X[indices[:, 1]] - X[indices[:, 0]]) / self.length
             elif kind == "bar_length":
                 _, length = self._bar_geometry(points, group)
-                value = length - group["target"]
+                value = (length - group["target"]) / group["target"]
             else:
                 *_, sine, cosine = self._dihedral_geometry(points, group)
                 value = self._dihedral_residual(group, sine, cosine)
@@ -182,14 +202,14 @@ class CompiledConstraints:
         values = np.empty(size, dtype=float)
         for kind, group in self.groups.items():
             if kind == "fixed":
-                block = np.ones(len(group["rows"]))
+                block = np.full(len(group["rows"]), 1.0 / self.length)
             elif kind == "horizontal":
-                block = np.tile([-1.0, 1.0], len(group["rows"]))
+                block = np.tile([-1.0, 1.0], len(group["rows"])) / self.length
             elif kind == "bar_length":
                 delta, length = self._bar_geometry(points, group)
                 if np.any(length == 0.0):
                     raise ValueError("Bar-length Jacobian is undefined for coincident points.")
-                direction = delta / length[:, None]
+                direction = delta / (length * group["target"])[:, None]
                 block = np.concatenate((-direction, direction), axis=1)
             else:
                 block = self._dihedral_gradient(group, points)

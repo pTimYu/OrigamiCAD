@@ -233,6 +233,18 @@ def _loaded_flat_points(metadata: Mapping, points) -> dict:
     return flat
 
 
+def _loaded_layers(metadata: Mapping, surfaces) -> list[list[str]]:
+    """The layers of a 3D file: lists of the panel IDs of each layer."""
+    layers = metadata.get("layers", [])
+    if not isinstance(layers, list) or not all(isinstance(layer, list) for layer in layers):
+        raise ValueError("The 'layers' entry must be a list of lists of panel IDs.")
+    for index, layer in enumerate(layers):
+        missing = [sid for sid in layer if sid not in surfaces]
+        if missing:
+            raise ValueError(f"Layer {index} lists missing panels: {missing[:5]}.")
+    return [list(layer) for layer in layers]
+
+
 def _check_loadable(data: Mapping) -> None:
     """Raise ValueError for data that the readers would refuse.
 
@@ -246,6 +258,7 @@ def _check_loadable(data: Mapping) -> None:
         vertices = _loaded_vertices(surface_id, surface, points)
         read_holes(surface_id, surface, [points[pid] for pid in vertices], dimension)
     _loaded_flat_points(data, points)
+    _loaded_layers(data, surfaces)
 
 
 _AUTO_ID = re.compile(r"(\d+)")
@@ -426,6 +439,7 @@ class TwoDDrawer:
         self._point_index = None
         self._line_grid = None
         self._undo_log = None
+        self._undo_snapshot = None
 
     @property
     def unit(self) -> str:
@@ -487,6 +501,7 @@ class TwoDDrawer:
         if self._undo_log is not None:
             yield
             return
+        self._undo_snapshot = None
         record = (
             len(self.points), len(self.lines), len(self.surfaces),
             {sid: len(surface.holes) for sid, surface in self.surfaces.items()},
@@ -502,11 +517,26 @@ class TwoDDrawer:
             raise
         finally:
             self._undo_log = None
+            self._undo_snapshot = None
+
+    def _keep_for_undo(self) -> None:
+        """Keep a copy to undo from before removing or moving geometry.
+
+        Appends and kind changes are undone from the record alone; an
+        operation that removes or moves geometry inside an all-or-nothing
+        operation first keeps a copy of the points, lines, and panels.
+        """
+        if self._undo_log is not None and self._undo_snapshot is None:
+            self._undo_snapshot = copy.deepcopy((self.points, self.lines, self.surfaces))
 
     def _undo(self, record, kinds) -> None:
         num_points, num_lines, num_surfaces, holes, counters, attrs = record
+        if self._undo_snapshot is not None:
+            self.points, self.lines, self.surfaces = self._undo_snapshot
         for line, kind in reversed(kinds):
-            line.kind = kind
+            restored = self.lines.get(line.id)
+            if restored is not None:
+                restored.kind = kind
         for table, size in ((self.points, num_points), (self.lines, num_lines),
                             (self.surfaces, num_surfaces)):
             for key in list(table)[size:]:
@@ -533,6 +563,20 @@ class TwoDDrawer:
             line.kind = kind
 
     @contextmanager
+    def batch(self):
+        """Draw many things fast, and all or nothing.
+
+        Inside ``with pattern.batch():`` the drawing methods find existing
+        points, lines, and panels through indexes built once for the block,
+        so adding the thousandth costs about as much as adding the first.
+        If the block raises, the pattern is left as it was before it. Blocks
+        nest; the outermost decides. Change the pattern only through its
+        methods inside a block: the indexes do not see direct edits.
+        """
+        with self._all_or_nothing(), self._index_geometry():
+            yield self
+
+    @contextmanager
     def _index_geometry(self):
         """Index append-only layout construction, then discard the indexes.
 
@@ -542,6 +586,20 @@ class TwoDDrawer:
         if self._geometry_indexes is not None:
             yield
             return
+        self._build_indexes()
+        try:
+            yield
+        finally:
+            self._geometry_indexes = None
+            self._point_index = None
+            self._line_grid = None
+
+    def _reindex(self) -> None:
+        """Rebuild the indexes of an active batch after geometry moved or went."""
+        if self._geometry_indexes is not None:
+            self._build_indexes()
+
+    def _build_indexes(self) -> None:
         line_index, surface_index, entries = {}, {}, []
         points = self.points
         base, rel = max(self._point_tol, self._MIN_LINE_TOL), self._rel_tol
@@ -558,17 +616,9 @@ class TwoDDrawer:
         magnitude = max(
             (max(abs(point.x), abs(point.y)) for point in points.values()), default=0.0,
         )
-        point_index = self._bucket_points(self._merge_tolerance(magnitude, 0.0))
-        line_grid = _LineGrid(entries)
         self._geometry_indexes = line_index, surface_index
-        self._point_index = point_index
-        self._line_grid = line_grid
-        try:
-            yield
-        finally:
-            self._geometry_indexes = None
-            self._point_index = None
-            self._line_grid = None
+        self._point_index = self._bucket_points(self._merge_tolerance(magnitude, 0.0))
+        self._line_grid = _LineGrid(entries)
 
     @staticmethod
     def _point_bucket(x, y, width):
@@ -1215,7 +1265,7 @@ class TwoDDrawer:
             auto_boundary=auto_boundary,
         )
 
-    def add_parallelogram(
+    def add_quadrilateral(
         self,
         p1: str,
         p2: str,
@@ -1225,10 +1275,7 @@ class TwoDDrawer:
         auto_boundary: bool = False,
     ) -> str:
         """
-        Add a 4-vertex rigid panel.
-
-        The code does not yet check whether it is geometrically a true parallelogram.
-        It only stores it as a 4-vertex rigid surface.
+        Add a four-cornered rigid panel, its corners in order.
         """
         return self.add_surface(
             [p1, p2, p3, p4],
@@ -1267,6 +1314,92 @@ class TwoDDrawer:
         hole = self._fitted_hole(surface_id, cx, cy, diameter)
         self.surfaces[surface_id].holes.append(hole)
         return surface_id
+
+    def remove_surfaces(self, surface_ids) -> None:
+        """Cut panels out of the pattern.
+
+        A valley, mountain, or rigid line that a removed panel shared with a
+        panel that stays becomes a side line, the cut edge of that panel.
+        Lines along edges no panel keeps go, except construction lines, and
+        so do points of the removed panels that no panel or line uses any
+        more. Holes go with their panels. A missing panel ID raises
+        ValueError, and then nothing is removed.
+        """
+        surface_ids = list(dict.fromkeys(surface_ids))
+        missing = [sid for sid in surface_ids if sid not in self.surfaces]
+        if missing:
+            raise ValueError(f"These panels do not exist: {missing[:5]}.")
+        self._keep_for_undo()
+
+        def edges(corners):
+            return {tuple(sorted((a, b))) for a, b in zip(corners, corners[1:] + corners[:1])}
+
+        removed_edges, candidates = set(), set()
+        for surface_id in surface_ids:
+            corners = self.surfaces.pop(surface_id).vertices
+            removed_edges |= edges(corners)
+            candidates.update(corners)
+        uses = {}
+        for surface in self.surfaces.values():
+            for edge in edges(surface.vertices):
+                uses[edge] = uses.get(edge, 0) + 1
+        for line_id, line in list(self.lines.items()):
+            edge = tuple(sorted((line.start, line.end)))
+            if edge not in removed_edges or line.kind == "construction":
+                continue
+            if uses.get(edge, 0) == 0:
+                del self.lines[line_id]
+                candidates.update(edge)
+            elif uses[edge] == 1 and line.kind != "side":
+                line.kind = "side"
+        used = {pid for surface in self.surfaces.values() for pid in surface.vertices}
+        used.update(pid for line in self.lines.values() for pid in (line.start, line.end))
+        for point_id in candidates - used:
+            del self.points[point_id]
+        self._reindex()
+
+    def transform(
+        self,
+        *,
+        rotation: float = 0.0,
+        center: Tuple[float, float] = (0.0, 0.0),
+        offset: Tuple[float, float] = (0.0, 0.0),
+        mirror: bool = False,
+        unit: Literal["deg", "rad"] = "deg",
+    ) -> None:
+        """Move the whole pattern rigidly.
+
+        Every point is mirrored across the vertical line through ``center``
+        when ``mirror`` is true, turned by ``rotation`` counterclockwise
+        about ``center``, and shifted by ``offset``. Holes keep their places
+        on their panels. Mountain and valley labels stay as they are, so a
+        mirrored pattern folds into the mirror image of the shape; exchange
+        them as well to fold the same shape from the other side of the sheet.
+        """
+        if unit not in ("deg", "rad"):
+            raise ValueError("unit must be 'deg' or 'rad'.")
+        if not isinstance(mirror, bool):
+            raise ValueError("mirror must be a boolean.")
+        angle = finite("rotation", rotation)
+        if unit == "deg":
+            angle = math.radians(angle)
+        try:
+            cx, cy = center
+            dx, dy = offset
+        except (TypeError, ValueError):
+            raise ValueError("center and offset must be pairs (x, y).") from None
+        cx, cy = finite("center x", cx), finite("center y", cy)
+        dx, dy = finite("offset x", dx), finite("offset y", dy)
+        cosine, sine = math.cos(angle), math.sin(angle)
+        self._keep_for_undo()
+        for point in self.points.values():
+            relative_x = point.x - cx
+            relative_y = point.y - cy
+            if mirror:
+                relative_x = -relative_x
+            point.x = cx + cosine * relative_x - sine * relative_y + dx
+            point.y = cy + sine * relative_x + cosine * relative_y + dy
+        self._reindex()
 
     def _fitted_hole(self, surface_id: str, cx: float, cy: float, diameter: float) -> PanelHole:
         """The hole as it would be added to a panel; ValueError if it does not fit."""

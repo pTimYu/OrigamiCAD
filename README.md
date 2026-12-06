@@ -18,6 +18,7 @@ such as snap-through, is outside its scope.
 - [Models and coordinates](#models-and-coordinates)
 - [Cargo dimensions](#cargo-dimensions)
 - [Panel clearance](#panel-clearance)
+- [Layer stacks](#layer-stacks)
 - [Drawing](#drawing)
 - [Files](#files)
 - [Hexagon structure](#hexagon-structure)
@@ -118,8 +119,13 @@ extrusion direction, the full sketch profile must fit within the sheet's
 projected footprint and clear any openings.
 
 Use `separate_layer_parts=True` for Abaqus/CAE to export one part per stacked
-layer with its individual panel faces. A positive `thickness` exports
-a separate solid for each panel.
+layer, one per entry of `model.layers` (see [Layer stacks](#layer-stacks)), with
+its individual panel faces. A positive `thickness` exports a separate solid for
+each panel.
+
+`model.save_stl(path, thickness=0.0)` writes a triangle mesh. Panels may be
+concave, hole punches stay open, and with a positive `thickness` every panel is
+a closed solid with walls around its holes.
 
 ### Single SolidWorks surface export
 
@@ -234,7 +240,7 @@ that order, give exactly `hex_loops(n=2)`. Run
 
 Patterns that are not made of hexagon cells use the drawing methods of
 `TwoDDrawer` directly: `add_point`, `add_line`, `add_surface`, `add_triangle`,
-`add_parallelogram`, and `add_hole_punch`. Coordinates must be finite numbers.
+`add_quadrilateral`, and `add_hole_punch`. Coordinates must be finite numbers.
 A point added within `point_tol + rel_tol * max(|x|, |y|)` of an existing
 point is that point (defaults `1e-9` and `1e-12`): `point_tol` is a distance
 in the pattern's unit, and the `rel_tol` part grows with the distance from the
@@ -264,9 +270,27 @@ lines and panels say all it needs. A JSON file holds JSON data: dictionaries wit
 keys, lists, strings, numbers, booleans, and None. Tuples and NumPy arrays
 are saved as lists and NumPy scalars as numbers; other values, and
 dictionary keys that are not strings, raise `TypeError` naming the entry
-when the pattern is saved or turned into a dictionary with `to_dict()`. A new pattern family therefore needs no change to the
-core: it adds its own module with its own building blocks, and any pattern
-folds with `fold_creases` (see [Any crease pattern](#any-crease-pattern)).
+when the pattern is saved or turned into a dictionary with `to_dict()`.
+
+Three methods help a pattern function build and edit its pattern:
+
+- `with pattern.batch():` groups drawing calls. Inside the block they find
+  existing points, lines, and panels through indexes built once, so adding
+  thousands costs about as much each as adding the first (a 40 × 40 sheet
+  of quadrilaterals draws in 0.02 s instead of 2.6 s), and if the block
+  raises, the pattern is left as it was before it, removals and moves
+  included. Inside a block, change the pattern only through its methods.
+- `pattern.remove_surfaces(ids)` cuts panels out. A crease or rigid line a
+  removed panel shared with a panel that stays becomes a side line, the cut
+  edge; lines and points nothing uses any more go, and holes go with their
+  panels.
+- `pattern.transform(rotation=0.0, center=(0, 0), offset=(0, 0),
+  mirror=False)` moves the whole pattern rigidly; holes stay on their panels.
+
+`hex_loops` and `hex_rectangle` use only these public methods, so a new
+pattern family needs no change to the core: it adds its own module with its
+own building blocks, and any pattern folds with `fold_creases` (see
+[Any crease pattern](#any-crease-pattern)).
 
 ## Laser-cut sheet layouts
 
@@ -351,11 +375,20 @@ A mapping drives only the named creases; the others turn freely, and their
 labels are then not enforced. The angles must suit each other, as those of
 one rigid fold do. For a Miura-ori vertex, for example, the two collinear
 creases fold by equal and opposite amounts. Targets that cannot close
-leave a least-squares compromise, which `result.report.max_abs_residual`
-shows. With `steps=3` (the default) each crease moves linearly from its
-current angle to its target in three first-order steps before a nonlinear
-solve refines the result. Starting exactly flat is a branch point, so drive
-every crease there and let the labels choose the branch.
+leave a least-squares compromise: `result.report.success` only says that the
+optimizer stopped normally, and `result.report.feasible` whether every
+constraint holds (see [Residuals](#residuals)). With `steps=3` (the default)
+each crease moves linearly from its current angle to its target in three
+first-order steps before a nonlinear solve refines the result.
+
+Starting exactly flat is a branch point: driving some creases can leave the
+others free to fold against their labels, as when one straight crease line of
+a Miura-ori sheet folds alone, half its creases against their labels.
+`result.against_labels` lists such creases. When a fold from flat that drives
+some creases ends with any, `fold_creases` folds again with the free creases
+nudged toward their labels in the first step and keeps the result with fewer;
+for the Miura-ori sheet that is the Miura fold. Free creases that can fold
+both ways stay wherever the fold leaves them.
 
 `fold_creases` returns a `CreaseFoldResult` with `model`, `report`,
 `creases` (line ID to constraint ID), and `hybrid`, and leaves its input
@@ -409,8 +442,18 @@ nonlinear solver.
 `Cadder.solve` and `fold` use `x_scale="jac"` by default to scale
 coordinate updates using Jacobian column norms. Pass `x_scale=1.0` to disable
 variable scaling, or supply positive per-coordinate scales. Hybrid tangent
-prediction uses the same scaling option. Residual equations, their physical
-units, and the stopping tolerances are unchanged by this option.
+prediction uses the same scaling option. Residual equations and the stopping
+tolerances are unchanged by this option.
+
+### Residuals
+
+Residuals are dimensionless, so that one tolerance suits every pattern in any
+unit: a bar's residual is the relative change of its length, a fixed
+coordinate's, horizontal surface's, or surface height's is an offset divided
+by `model.reference_length` (the mean length of the model's bars), and a
+dihedral residual is in radians. A pattern drawn in metres folds exactly as
+the same pattern in millimetres. `report.feasible` is true when the largest
+residual is within `Cadder.solve`'s `feasibility_tol` (default `1e-6`).
 
 ### Initial guess
 
@@ -526,13 +569,43 @@ height = calculate_cargo_height(l=15.0, theta=135.0)
 `minimum_panel_clearance(model)` returns a `PanelClearance` with the smallest
 gap between panels that do not share an edge (`gap`), the pair it occurs at
 (`closest_pair`), and whether any panels pass through each other (`clipping`).
-It also unpacks like a tuple:
+Panels may be concave, and holes are open: a panel may pass through another's
+hole. It also unpacks like a tuple:
 
 ```python
-from origamicad.patterns.hexagon import minimum_panel_clearance
+from origamicad import minimum_panel_clearance
 
 gap, closest_pair, clipping = minimum_panel_clearance(model)
 ```
+
+## Layer stacks
+
+`stack_layers(model, num_layers)` and `stack_mixed_layers(layers, ...)` stack
+folded layers into a static assembly. A layer's contact panels are the ones
+that lie level at its lowest and highest heights (`contact_panels(model)`,
+`panel_levels(model)`). Even layers keep their orientation; odd layers are
+reflected in height and exchange their mountain and valley lines, so each
+layer's top panels meet those of the layer above and its bottom panels those
+of the layer below. Contacts are matched by geometry, so a layer with a cavity
+bonds to the matching part of a filled layer. Given 2D patterns, the reference
+pattern is folded with `solve(model, **solve_options)`, by default
+`fold_creases`, and the others, subsets of it, take its folded geometry.
+
+```python
+from origamicad import stack_mixed_layers
+
+stack = stack_mixed_layers([filled, cavity], layer_counts=[4, 6],
+                           solve_options={"dihedral": angles})
+print(stack.layer_height, [i.adhesive_area for i in stack.interfaces])
+```
+
+The assembly names each layer's points and panels `layer_<index>::<ID>`, and
+`stack.model.layers` lists the panels of each layer; 3D JSON files keep it,
+and `save_step(..., separate_layer_parts=True)` exports one part per layer.
+The hexagon functions of the same names check the hexagon structure first and
+fold with the hexagon `fold`, so their `solve_options` are those of `fold`,
+such as `{"final_dihedral": 135.0}`; `layer_panel_levels(model)` gives the
+heights of the valley and mountain triangles.
 
 ## Drawing
 
@@ -573,7 +646,8 @@ A 3D file also keeps `flat_points`, each point's place `[x, y]` in the flat
 pattern, so that a folded model can be folded again (see
 [Folding again at another angle](#folding-again-at-another-angle)). `attrs`
 is a file's `attrs` entry; files written before it had one keep the entries
-of `attrs` at the top level, where the readers find them.
+of `attrs` at the top level, where the readers find them. A stacked model's
+file keeps its `layers`.
 
 Saving makes the whole file before writing it, so data a file cannot hold,
 such as a coordinate that is not finite, raises and leaves an existing file
@@ -624,7 +698,8 @@ J_constraint = model.constraint_jacobian(constraint_id, sparse=False)
 Rows follow `residual_vector()` order. Columns follow `model.coordinate_vector`,
 `[x0, y0, z0, x1, y1, z1, ...]`, including all model points for an individual
 constraint. The constraint kinds are bar lengths, fixed coordinates, signed
-dihedral increments, horizontal surfaces, and surface heights. Fixed-point
+dihedral increments, horizontal surfaces, and surface heights, with the
+dimensionless residuals described in [Residuals](#residuals). Fixed-point
 helpers create three fixed-coordinate rows.
 
 `Cadder.solve()` always uses the sparse analytic Jacobian, and so do the rank
@@ -736,6 +811,19 @@ constraints of `fold_creases`, `crease_<line ID>`, and its frame,
 shared fields of `ConstraintInfo` are gone. JSON files keep `attrs` in an
 `attrs` entry instead of at the top level.
 
+Residuals are dimensionless in 0.3: bar residuals are relative changes of
+length, and coordinate residuals offsets over `model.reference_length`.
+Code that compared `residual_vector()` or `max_abs_residual` with lengths
+compares them with these now; `report.feasible` says whether every
+constraint holds. `TwoDDrawer.add_parallelogram` is `add_quadrilateral`, and
+`minimum_panel_clearance`, `analyze_kinematics`, and the generic stacking
+functions are imported from `origamicad`; `origamicad.patterns` no longer
+lists the hexagon functions, which come from `origamicad.patterns.hexagon`.
+Stack results name the layers' contact panels by side: `bottom_levels` and
+`bottom_level` replace `valley_levels` and `valley_level`, and an interface's
+`contact_side` (`"top"` or `"bottom"`) replaces `contact_kind` (`"mountain"`
+or `"valley"`).
+
 `add_line` in 0.2 compared a new line only with a line between the same two
 points; there it kept the first of a side and a rigid line and let a crease
 replace a rigid line. 0.3 compares every overlap except those of construction
@@ -766,14 +854,16 @@ origamicad/
     _direct.py          # trust-region solver with sparse direct linear solves
     _tangent.py         # first-order dihedral prediction for hybrid solves
     folding.py          # fold_creases() and analyze_kinematics() for any pattern
+    triangulation.py    # triangles of concave and punched panels
     clearance.py        # gaps and intersections between folded panels
+    stacking.py         # layer stacks of any layers with level panels
   patterns/
     hexagon/
       layout.py         # unit cells, lattice points, hex_loops, hex_rectangle
       structure.py      # triangles and creases read from the geometry
       kinematics.py     # fold(): hexagon constraints and solving
       cargo.py          # cargo dimensions of a folded package
-      stacking.py       # layer stacks from solved models or 2D patterns
+      stacking.py       # hexagon layer stacks: checks and the hexagon fold
   io/                   # JSON, DXF, STL, and STEP export
     cad_export.py       # JSON, STL, and STEP export of 3D models
     dxf_export.py       # DXF export of 2D patterns
