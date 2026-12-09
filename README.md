@@ -246,7 +246,12 @@ point is that point (defaults `1e-9` and `1e-12`): `point_tol` is a distance
 in the pattern's unit, and the `rel_tol` part grows with the distance from the
 origin, as floating-point rounding does, so a pattern drawn far from the
 origin merges the points it computes twice just as one at the origin does.
-Repeated lines and panels merge as well.
+Repeated lines and panels merge as well. A panel must be a simple polygon:
+`add_surface` raises `ValueError` for corners that are collinear, so that
+the panel has no area, and for an outline that crosses or touches itself; a
+straight corner, on the line between its neighbours, is fine. Panels are
+joined only at the corners they share (see
+[Any crease pattern](#any-crease-pattern)).
 Lines that overlap are compared, except construction lines, which may
 overlap anything. A line drawn again along the same stretch merges into the
 existing line, even between other point IDs, and every line along that
@@ -363,6 +368,16 @@ every driven crease holds its angle, folding to the side its label gives. A
 rigid line between two panels does not fold: it keeps the angle it has, flat
 in a flat pattern. Nothing else is prescribed: panel heights follow from the
 angles.
+
+Panels are joined only at the corners they share. Where a corner of one
+panel lies inside an edge of another, a T-junction, that panel needs the
+corner too (a straight corner is fine), or the two are not joined there;
+`fold_creases` refuses such a pattern with `ValueError` naming the corner
+and the edge, and refuses two lines along one edge between two panels as
+well. `model.add_crease_constraints()`, which `fold` uses too, makes these
+checks. Naming a line that is not a crease between two panels raises
+`ValueError` saying why: it is a side or rigid line, or an edge of one panel,
+of none, or of three or more.
 
 ```python
 from origamicad import Cadder, fold_creases
@@ -596,8 +611,9 @@ height = calculate_cargo_height(l=15.0, theta=135.0)
 gap between panels that do not share an edge (`gap`), the pair it occurs at
 (`closest_pair`), and whether any panels pass through each other (`clipping`).
 Panels may be concave. Holes are ignored here: a panel counts as solid across
-its holes, so one passing through another's hole counts as clipping. It also
-unpacks like a tuple:
+its holes, so one passing through another's hole counts as clipping. The
+tests are relative to the panels' size, so a model drawn in metres gives the
+same answer as in millimetres. It also unpacks like a tuple:
 
 ```python
 from origamicad import minimum_panel_clearance
@@ -660,10 +676,15 @@ in files without that entry. Folded models are 3D: save them with
 `to_2d_drawer()` or `save_xy_dxf()`.
 
 The readers check the data as they read it: coordinates must be finite,
-line kinds known, lines and panels must use existing points, and every hole
-must fit in its panel, in a 3D file also in the panel's plane. A problem
-raises `ValueError` naming the record. The object read owns its data, and its
-new IDs continue after the largest ones in the file. A panel's entry lists
+line kinds known, lines and panels must use existing points, every panel
+must be a simple polygon, as `add_surface` requires (in a 3D file, in its
+own plane), and every hole must fit in its panel, in a 3D file also in the
+panel's plane. A problem raises `ValueError` naming the record. The savers
+check the same, so a file that is written can be read back: the projection
+of a folded model in which a panel stands upright, a panel without area in
+2D, can be saved as DXF but not as a 2D JSON file; save the 3D model
+instead. The object read owns its data, and its new IDs continue after the
+largest ones in the file. A panel's entry lists
 its holes, each with the `center` where it is now and its `diameter`, so
 `to_2d_drawer()` returns a flat model's pattern with its holes. A hole of a
 tilted panel projects to an ellipse, which the projection draws with side
@@ -855,6 +876,18 @@ Stack results name the layers' contact panels by side: `bottom_levels` and
 `bottom_level` replace `valley_levels` and `valley_level`, and an interface's
 `contact_side` (`"top"` or `"bottom"`) replaces `contact_kind` (`"mountain"`
 or `"valley"`).
+
+0.3 refuses a panel that is not a simple polygon, with collinear corners,
+two corners in a row at one place, or an outline that crosses or touches
+itself, when it is drawn and when a file is read, so a file with one no
+longer loads; such a panel used to be accepted and to fail later, in a
+fold, in clearance, or in export. `fold_creases` and
+`model.add_crease_constraints()` refuse a T-junction, a corner of one panel
+inside an edge of another, and two lines along one edge between two
+panels: either leaves panels apart that look joined, or a hinge with two
+kinds. `minimum_panel_clearance` tests relative to the panels' size, so it
+finds crossings between small panels in a large unit, such as millimetre
+panels drawn in metres, which it used to miss.
 
 `add_line` in 0.2 compared a new line only with a line between the same two
 points; there it kept the first of a side and a rigid line and let a crease

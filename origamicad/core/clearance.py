@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import math
 from typing import TYPE_CHECKING, NamedTuple
 
 import numpy as np
@@ -11,7 +12,10 @@ from .triangulation import panel_triangles
 if TYPE_CHECKING:
     from .cadder import Cadder
 
-_EPSILON = 1e-24
+# Every test compares like with like, a product of lengths with the same
+# product of the lengths involved, so the result does not depend on the unit.
+# Two directions whose squared sine is below this count as parallel.
+_PARALLEL = 1e-24
 
 
 class PanelClearance(NamedTuple):
@@ -34,7 +38,7 @@ def _cross(a, b) -> np.ndarray:
 def _point_segment_distance(point, start, end) -> float:
     direction = end - start
     length_squared = float(np.dot(direction, direction))
-    if length_squared <= _EPSILON:
+    if length_squared == 0.0:
         return float(np.linalg.norm(point - start))
     parameter = float(np.dot(point - start, direction) / length_squared)
     parameter = min(1.0, max(0.0, parameter))
@@ -46,13 +50,13 @@ def _segment_segment_distance(a0, a1, b0, b1) -> float:
     da, db, offset = a1 - a0, b1 - b0, a0 - b0
     aa, bb, ab = float(np.dot(da, da)), float(np.dot(db, db)), float(np.dot(da, db))
     a_offset, b_offset = float(np.dot(da, offset)), float(np.dot(db, offset))
-    if aa <= _EPSILON:
+    if aa == 0.0:
         return _point_segment_distance(a0, b0, b1)
-    if bb <= _EPSILON:
+    if bb == 0.0:
         return _point_segment_distance(b0, a0, a1)
 
     denominator = aa * bb - ab * ab
-    s = (ab * b_offset - bb * a_offset) / denominator if denominator > _EPSILON else 0.0
+    s = (ab * b_offset - bb * a_offset) / denominator if denominator > _PARALLEL * aa * bb else 0.0
     s = min(1.0, max(0.0, s))
     t = (ab * s + b_offset) / bb
     if t < 0.0:
@@ -95,8 +99,9 @@ def _point_triangle_distance(point, a, b, c) -> float:
         parameter = (d4 - d3) / (d4 - d3 + d5 - d6)
         return float(np.linalg.norm(point - (b + parameter * (c - b))))
 
+    # The denominator is |ab x ac|^2: zero only for a triangle without area.
     denominator = vc + vb + va
-    if abs(denominator) <= _EPSILON:
+    if abs(denominator) <= _PARALLEL * float(np.dot(ab, ab)) * float(np.dot(ac, ac)):
         return min(
             _point_segment_distance(point, a, b),
             _point_segment_distance(point, b, c),
@@ -107,12 +112,22 @@ def _point_triangle_distance(point, a, b, c) -> float:
 
 
 def _segment_triangle_intersections(start, end, a, b, c, tolerance=1e-10):
-    """Return (inclusive contact, proper intersection) from one Möller-Trumbore test."""
+    """Return (inclusive contact, proper intersection) from one Möller-Trumbore test.
+
+    ``tolerance`` is relative: the segment counts as parallel to the triangle
+    when the sine of its angle to the triangle's plane is about that small,
+    and the parameters along the segment and across the triangle may miss
+    their ranges by that much.
+    """
     direction = end - start
     ab, ac = b - a, c - a
     cross_direction = _cross(direction, ac)
     determinant = float(np.dot(ab, cross_direction))
-    if abs(determinant) <= tolerance:
+    # The determinant is |direction| |ab| |ac| times sines of their angles.
+    size = math.sqrt(
+        float(np.dot(direction, direction)) * float(np.dot(ab, ab)) * float(np.dot(ac, ac))
+    )
+    if abs(determinant) <= tolerance * size:
         return False, False
 
     inverse = 1.0 / determinant
@@ -206,7 +221,9 @@ def minimum_panel_clearance(model: Cadder) -> PanelClearance:
     are excluded because their edge contact is intentional.  Panels sharing
     only one vertex are still tested for transverse intersection; their
     permanent point contact is omitted only from the minimum-gap statistic.
-    Panels may be concave. Holes count as solid panel.
+    Panels may be concave. Holes count as solid panel. The tests are
+    relative to the sizes involved, so the result does not depend on the
+    unit: panels drawn in metres give the same answer as in millimetres.
 
     Returns a :class:`PanelClearance` with ``gap``, ``closest_pair`` (two
     surface IDs, or None), and ``clipping``. It also unpacks as

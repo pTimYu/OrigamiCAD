@@ -259,7 +259,11 @@ def fold_creases(
     ``fixed_panel`` (by default the first panel) stays in place, as does the
     first panel of every other piece that shares no point with it; nothing
     else is prescribed, so panel heights follow from the angles. The
-    model's other constraints are kept and enforced as well.
+    model's other constraints are kept and enforced as well. Panels are
+    joined only at the corners they share: a corner of one panel inside an
+    edge of another (a T-junction), two lines along one edge, and a driven
+    line that is not a crease between two panels raise ValueError saying
+    why (see :meth:`Cadder.add_crease_constraints`).
 
     ``model`` is not changed. ``result.model`` is a new, folded model that
     shares unchanged topology with ``model``; ``result.creases`` maps each

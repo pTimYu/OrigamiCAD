@@ -27,13 +27,14 @@ from .holes import (
     position_in_frame,
 )
 from .jacobian import JacobianBuilder
-from .topology import hinge_lines, panel_rigidity_plan
+from .topology import hinge_lines, panel_rigidity_plan, panels_by_edge, t_junctions
 from .two_d_drawer import (
     PATTERN_FORMAT,
     Line2D,
     Point2D,
     Surface2D,
     TwoDDrawer,
+    _check_outline,
     _loaded_attrs,
     _loaded_coordinates,
     _loaded_flat_points,
@@ -261,12 +262,13 @@ class Cadder(CadVisualizationMixin):
         The data is checked as it is read: a 2D pattern, coordinates that are
         not three finite numbers, unknown line kinds (a line without a kind
         is a side line, as in 2D), references to missing points or
-        surfaces, and holes that do not fit in their panels raise
-        ValueError. The model owns copies of everything it reads. In files
-        written before holes belonged to panels, the hole punches of panels
-        become panel holes, and their outline points and lines are left out.
-        Files written before ``attrs`` had its own entry keep its entries at
-        the top level, where they are read from.
+        surfaces, panels that are not simple polygons in their planes (see
+        :meth:`TwoDDrawer.add_surface`), and holes that do not fit in their
+        panels raise ValueError. The model owns copies of everything it
+        reads. In files written before holes belonged to panels, the hole
+        punches of panels become panel holes, and their outline points and
+        lines are left out. Files written before ``attrs`` had its own entry
+        keep its entries at the top level, where they are read from.
         """
         info = _loaded_info(metadata)
         if info.get("dimension") == 2 or info.get("format") == PATTERN_FORMAT:
@@ -286,12 +288,11 @@ class Cadder(CadVisualizationMixin):
         for line_id, line in _loaded_table(metadata, "lines").items():
             start, end, kind = _loaded_line(line_id, line, model._point_index)
             model.lines[line_id] = {"start": start, "end": end, "kind": kind}
-        model.surfaces = {
-            surface_id: {
-                "vertices": _loaded_vertices(surface_id, surface, model._point_index),
-            }
-            for surface_id, surface in _loaded_table(metadata, "surfaces").items()
-        }
+        model.surfaces = {}
+        for surface_id, surface in _loaded_table(metadata, "surfaces").items():
+            vertices = _loaded_vertices(surface_id, surface, model._point_index)
+            _check_outline(surface_id, vertices, [model.point_array(pid) for pid in vertices])
+            model.surfaces[surface_id] = {"vertices": vertices}
         holes, ring_points, ring_lines = loaded_holes(
             metadata,
             {pid: model.point_array(pid) for pid in model.point_ids},
@@ -900,17 +901,31 @@ class Cadder(CadVisualizationMixin):
         :attr:`flat_points`, which a model made from a pattern keeps. A
         folded model without them raises ValueError. Existing constraints
         under these IDs are kept as they are. ``line_ids`` limits the
-        creases; naming a line that is not such a crease raises ValueError.
+        creases; naming a line that is not such a crease raises ValueError,
+        which says why: it is a side or rigid line, or an edge of one panel,
+        of none, or of three or more.
+
+        Panels are joined only at the corners they share. Before it adds a
+        constraint, a corner of one panel that lies inside an edge of
+        another that does not have it as a corner (a T-junction), and two
+        lines along one edge between two panels, raise ValueError: either
+        would leave panels apart that look joined, or a hinge with two
+        kinds. T-junctions are looked for in the flat layout, so a folded
+        model without :attr:`flat_points` is not checked for them.
         """
         creases = self._hinge_lines(("valley", "mountain"))
-        if line_ids is None:
-            selected = list(creases)
-        else:
-            selected = list(dict.fromkeys(line_ids))
-            unknown = [lid for lid in selected if lid not in creases]
-            if unknown:
-                raise ValueError(f"These lines are not creases between two panels: {unknown}.")
-        missing = [lid for lid in selected if f"crease_{lid}" not in self.constraints]
+        selected = list(creases) if line_ids is None else list(dict.fromkeys(line_ids))
+        unknown = [lid for lid in selected if lid not in creases]
+        missing = [
+            lid for lid in selected
+            if lid in creases and f"crease_{lid}" not in self.constraints
+        ]
+        if unknown or missing:
+            # New constraints read the creases from the panels, so check first
+            # that the panels are joined where they look joined.
+            self._check_joints()
+        if unknown:
+            raise ValueError(self._not_hinges(unknown, ("valley", "mountain"), "creases"))
         flat_now = not missing or self._is_flat()
         if not flat_now:
             unplaced = [
@@ -958,13 +973,14 @@ class Cadder(CadVisualizationMixin):
         in a flat pattern. Unlike crease constraints, these may be added to
         a folded model. Existing constraints under these IDs are kept as
         they are. ``line_ids`` limits the lines; naming a line that is not a
-        rigid line between two panels raises ValueError.
+        rigid line between two panels raises ValueError, which says why, as
+        :meth:`add_crease_constraints` does.
         """
         rigid = self._hinge_lines(("rigid",))
         selected = list(rigid) if line_ids is None else list(dict.fromkeys(line_ids))
         unknown = [lid for lid in selected if lid not in rigid]
         if unknown:
-            raise ValueError(f"These lines are not rigid lines between two panels: {unknown}.")
+            raise ValueError(self._not_hinges(unknown, ("rigid",), "rigid lines"))
         result = {}
         for lid in selected:
             cid = f"rigid_{lid}"
@@ -1046,6 +1062,77 @@ class Cadder(CadVisualizationMixin):
         Return {line ID: (start, end, kind, [its two panels])}.
         """
         return hinge_lines(self, kinds)
+
+    def _not_hinges(self, line_ids, kinds, what: str) -> str:
+        """Say why lines are not ``what``: lines of ``kinds`` between two panels."""
+        panels_of_edge = panels_by_edge(self)
+        reasons = []
+        for lid in line_ids[:5]:
+            if lid not in self.lines:
+                reasons.append(f"there is no line {lid!r}")
+                continue
+            start, end, kind = self._line_info(lid)
+            panels = panels_of_edge.get(frozenset((start, end)), [])
+            if kind not in kinds:
+                reasons.append(f"{lid!r} is a {kind} line")
+            elif not panels:
+                reasons.append(f"{lid!r} is an edge of no panel")
+            elif len(panels) == 1:
+                reasons.append(f"{lid!r} is an edge of panel {panels[0]!r} only")
+            else:
+                reasons.append(
+                    f"{lid!r} is an edge of {len(panels)} panels, {', '.join(map(repr, panels))}"
+                )
+        if len(line_ids) > 5:
+            reasons.append(f"and {len(line_ids) - 5} more")
+        return (
+            f"These lines are not {what} between two panels: {'; '.join(reasons)}. "
+            "A hinge is a line along an edge of exactly the two panels it joins."
+        )
+
+    def _check_joints(self) -> None:
+        """Raise ValueError where panels look joined but are not.
+
+        Two lines along one edge between two panels give that hinge two
+        kinds. A corner of one panel inside an edge of another that does not
+        have it as a corner, a T-junction, leaves the two apart there, as
+        panels are joined only at the corners they share. T-junctions are
+        looked for in the flat layout: the model's own when it lies flat,
+        otherwise its flat_points, without which they are not looked for.
+        """
+        along_edge: Dict[frozenset, List[str]] = {}
+        for lid, (start, end, _, _) in self._hinge_lines(("valley", "mountain", "rigid")).items():
+            along_edge.setdefault(frozenset((start, end)), []).append(lid)
+        for lids in along_edge.values():
+            if len(lids) > 1:
+                start, end, _ = self._line_info(lids[0])
+                kinds = ", ".join(f"{lid!r} ({self._line_info(lid)[2]})" for lid in lids)
+                raise ValueError(
+                    f"The lines {kinds} lie along one edge, {start}-{end}: a hinge "
+                    "between two panels takes one line. Keep one of them."
+                )
+        corners = {pid for sid in self.surfaces for pid in self._surface_vertices(sid)}
+        if self._is_flat():
+            layout = dict(zip(self._point_ids, self.coordinates[:, :2].tolist()))
+        elif corners <= self.flat_points.keys():
+            layout = self.flat_points
+        else:
+            return
+        junctions = t_junctions(self, layout)
+        if not junctions:
+            return
+        corner, panel, (start, end) = junctions[0]
+        owners = [sid for sid in self.surfaces if corner in self._surface_vertices(sid)]
+        them = "them" if len(owners) > 1 else "it"
+        more = f" There are {len(junctions) - 1} more like it." if len(junctions) > 1 else ""
+        raise ValueError(
+            f"Panels are joined only at the corners they share, but corner '{corner}' "
+            f"of {'panels' if len(owners) > 1 else 'panel'} {', '.join(map(repr, owners))} "
+            f"lies inside the edge {start}-{end} of panel '{panel}', which does not "
+            f"have it as a corner, so '{panel}' is not joined to {them} there. Give "
+            f"'{panel}' the corner '{corner}' between '{start}' and '{end}'; a straight "
+            f"corner is fine.{more}"
+        )
 
     def _far_vertex(self, surface_id: str, start: str, end: str) -> str:
         """The vertex of a panel farthest from the line through one of its edges.

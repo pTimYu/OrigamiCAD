@@ -70,7 +70,7 @@ def panel_frame(surface_id: str, corners) -> tuple[np.ndarray, ...]:
     normal = np.cross(offsets, np.roll(offsets, -1, axis=0)).sum(axis=0)
     twice_area = float(np.linalg.norm(normal))
     if not (extent > 0.0 and twice_area > 1e-12 * extent * extent):
-        raise ValueError(f"Panel '{surface_id}' has no area, so it cannot carry a hole.")
+        raise ValueError(f"Panel '{surface_id}' has no area.")
     normal = normal / twice_area
     edge = offsets[1] - (offsets[1] @ normal) * normal
     length = float(np.linalg.norm(edge))

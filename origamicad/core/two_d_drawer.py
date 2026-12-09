@@ -24,6 +24,7 @@ from .holes import (
     position_in_frame,
     read_holes,
 )
+from .triangulation import outline_problem
 
 if TYPE_CHECKING:
     from matplotlib.axes import Axes
@@ -143,6 +144,17 @@ def _loaded_vertices(surface_id, surface, points) -> List[str]:
     return list(vertices)
 
 
+def _check_outline(surface_id, vertices, corners) -> None:
+    """Raise ValueError unless a loaded panel's corners outline a panel.
+
+    ``corners`` are the coordinates of ``vertices``, 2 or 3 per point; see
+    :func:`outline_problem` for what a panel needs.
+    """
+    problem = outline_problem(corners, vertices)
+    if problem is not None:
+        raise ValueError(f"Panel '{surface_id}' {problem}.")
+
+
 def _loaded_surface_holes(holes, surfaces, points) -> dict:
     """Loaded hole loops: lists of 3 or more existing points per surface."""
     if not isinstance(holes, Mapping):
@@ -256,7 +268,9 @@ def _check_loadable(data: Mapping) -> None:
         _loaded_line(line_id, line, points)
     for surface_id, surface in surfaces.items():
         vertices = _loaded_vertices(surface_id, surface, points)
-        read_holes(surface_id, surface, [points[pid] for pid in vertices], dimension)
+        corners = [points[pid] for pid in vertices]
+        _check_outline(surface_id, vertices, corners)
+        read_holes(surface_id, surface, corners, dimension)
     _loaded_flat_points(data, points)
     _loaded_layers(data, surfaces)
 
@@ -635,8 +649,9 @@ class TwoDDrawer:
 
         The data is checked as it is read: a 3D model, coordinates that are
         not finite numbers, unknown line kinds, references to missing
-        points or surfaces, and holes that do not fit in their panels raise
-        ValueError. The drawer owns copies of everything it reads, and its
+        points or surfaces, panels that are not simple polygons (see
+        :meth:`add_surface`), and holes that do not fit in their panels
+        raise ValueError. The drawer owns copies of everything it reads, and its
         new IDs continue after the largest ones in the data. In files
         written before holes belonged to panels, the hole punches of panels
         become panel holes, and their outline points and lines are left out.
@@ -669,6 +684,10 @@ class TwoDDrawer:
 
         for surface_id, surface in _loaded_table(metadata, "surfaces").items():
             vertices = _loaded_vertices(surface_id, surface, drawer.points)
+            _check_outline(
+                surface_id, vertices,
+                [(drawer.points[pid].x, drawer.points[pid].y) for pid in vertices],
+            )
             drawer.surfaces[surface_id] = Surface2D(surface_id, vertices)
 
         holes, ring_points, ring_lines = loaded_holes(
@@ -1172,7 +1191,10 @@ class TwoDDrawer:
         Add one polygonal rigid panel.
 
         If the same surface already exists, the surface is merged instead
-        of creating a duplicate.
+        of creating a duplicate. The corners must outline a simple polygon:
+        corners that are collinear, so that the panel has no area, and an
+        outline that crosses or touches itself raise ValueError. A straight
+        corner, one on the line between its neighbours, is fine.
 
         Args:
             vertices:
@@ -1207,6 +1229,12 @@ class TwoDDrawer:
                 self._add_boundary_lines(vertices, boundary_kind)
 
             return existing_surface_id
+
+        problem = outline_problem(
+            [(self.points[pid].x, self.points[pid].y) for pid in vertices], vertices,
+        )
+        if problem is not None:
+            raise ValueError(f"The panel {list(vertices)} {problem}.")
 
         # A boundary line that is refused takes the new panel away with it.
         with self._all_or_nothing():
