@@ -248,7 +248,9 @@ def _loaded_flat_points(metadata: Mapping, points) -> dict:
 def _loaded_layers(metadata: Mapping, surfaces) -> list[list[str]]:
     """The layers of a 3D file: lists of the panel IDs of each layer."""
     layers = metadata.get("layers", [])
-    if not isinstance(layers, list) or not all(isinstance(layer, list) for layer in layers):
+    if not isinstance(layers, list) or not all(
+        isinstance(layer, list) and all(isinstance(sid, str) for sid in layer) for layer in layers
+    ):
         raise ValueError("The 'layers' entry must be a list of lists of panel IDs.")
     for index, layer in enumerate(layers):
         missing = [sid for sid in layer if sid not in surfaces]
@@ -943,10 +945,10 @@ class TwoDDrawer:
         Returns:
             point_id
         """
-        x = float(x)
-        y = float(y)
-        if not (math.isfinite(x) and math.isfinite(y)):
-            raise ValueError(f"Point coordinates must be finite numbers; got ({x}, {y}).")
+        try:
+            x, y = finite("x", x), finite("y", y)  # refuses booleans and text too
+        except ValueError:
+            raise ValueError(f"Point coordinates must be finite numbers; got ({x!r}, {y!r}).") from None
 
         existing_id = self.find_point_by_coordinate(x, y)
 

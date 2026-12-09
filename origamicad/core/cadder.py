@@ -14,7 +14,8 @@ from scipy.sparse import csr_matrix
 
 from .._json import read_json
 from .._units import length_unit
-from ._direct import solve_direct, solve_holding_rigid
+from .._validation import finite, integer
+from ._direct import checked_x_scale, solve_direct, solve_holding_rigid
 from ._evaluation import AXIS_INDEX, RIGID_WEIGHT, CompiledConstraints, reference_length
 from .holes import (
     HOLE_SEGMENTS,
@@ -74,13 +75,18 @@ class Point3D:
         except KeyError:
             raise KeyError(f"Point '{self.id}' is no longer in the model.") from None
 
+    def _set(self, axis: int, value) -> None:
+        """Write one coordinate; it must be a finite number."""
+        number = finite(f"Point '{self.id}' {'xyz'[axis]}", value)
+        self._model._buffer[self._offset() + axis] = number
+
     @property
     def x(self) -> float:
         return float(self._model._buffer[self._offset()])
 
     @x.setter
     def x(self, value: float) -> None:
-        self._model._buffer[self._offset()] = value
+        self._set(0, value)
 
     @property
     def y(self) -> float:
@@ -88,7 +94,7 @@ class Point3D:
 
     @y.setter
     def y(self, value: float) -> None:
-        self._model._buffer[self._offset() + 1] = value
+        self._set(1, value)
 
     @property
     def z(self) -> float:
@@ -96,7 +102,7 @@ class Point3D:
 
     @z.setter
     def z(self, value: float) -> None:
-        self._model._buffer[self._offset() + 2] = value
+        self._set(2, value)
 
     def __repr__(self) -> str:
         return f"Point3D(id={self.id!r}, x={self.x!r}, y={self.y!r}, z={self.z!r})"
@@ -413,11 +419,9 @@ class Cadder(CadVisualizationMixin):
     def add_point(self, point_id: str, x: float, y: float, z: float) -> None:
         if point_id in self._point_index:
             raise ValueError(f"Point '{point_id}' already exists.")
-        x, y, z = float(x), float(y), float(z)
-        if not (math.isfinite(x) and math.isfinite(y) and math.isfinite(z)):
-            raise ValueError(
-                f"Point '{point_id}' must have finite coordinates; got ({x}, {y}, {z})."
-            )
+        x, y, z = (
+            finite(f"Point '{point_id}' {axis}", value) for axis, value in zip("xyz", (x, y, z))
+        )
 
         count = len(self._point_ids)
         if 3 * (count + 1) > self._buffer.size:
@@ -481,7 +485,14 @@ class Cadder(CadVisualizationMixin):
             raise ValueError(
                 f"Expected {expected} coordinate values, but got {values.size}."
             )
-        self._buffer[:expected] = values.reshape(-1)
+        values = values.reshape(-1)
+        bad = np.flatnonzero(~np.isfinite(values))
+        if bad.size:
+            raise ValueError(
+                f"Coordinates must be finite numbers; point "
+                f"'{self._point_ids[int(bad[0]) // 3]}' has {values[bad[0]]}."
+            )
+        self._buffer[:expected] = values
 
     def _set_points(self, point_ids, coordinates) -> None:
         """Replace all points with ``point_ids`` at ``coordinates``, (N, 3)."""
@@ -614,17 +625,20 @@ class Cadder(CadVisualizationMixin):
         c = self.point_array(point_left)
         d = self.point_array(point_right)
 
-        axis = self._unit_vector(b - a, name="dihedral axis")
-
+        edge = b - a
         u = c - a
         v = d - a
+        # Squared lengths the tests below compare with, so they do not
+        # depend on the unit.
+        u2, v2 = float(u @ u), float(v @ v)
+        axis = self._unit_vector(edge, "dihedral axis", max(float(edge @ edge), u2, v2))
 
         # Project both vectors onto the plane perpendicular to the crease axis.
         u_perp = u - np.dot(u, axis) * axis
         v_perp = v - np.dot(v, axis) * axis
 
-        u_hat = self._unit_vector(u_perp, name="projected left vector")
-        v_hat = self._unit_vector(v_perp, name="projected right vector")
+        u_hat = self._unit_vector(u_perp, "projected left vector", u2)
+        v_hat = self._unit_vector(v_perp, "projected right vector", v2)
 
         sin_angle = np.dot(axis, np.cross(u_hat, v_hat))
         cos_angle = np.dot(u_hat, v_hat)
@@ -707,16 +721,22 @@ class Cadder(CadVisualizationMixin):
     ) -> str:
         """Keep the distance between two points: ``||x2 - x1|| - L = 0``.
 
-        ``length`` defaults to the current distance. A bar that already links
-        the same two points is reused when ``merge_if_duplicate`` is true; a
-        different length for that pair is an error either way.
+        ``length`` defaults to the current distance; a given one must be a
+        finite positive number. A bar that already links the same two points
+        is reused when ``merge_if_duplicate`` is true; a different length for
+        that pair is an error either way.
         """
         if p1 == p2:
             raise ValueError("A bar-length constraint cannot use the same point twice.")
+        length_tol = finite("length_tol", length_tol, nonnegative=True)
         if length is None:
             length = float(np.linalg.norm(self.point_array(p2) - self.point_array(p1)))
-        if length <= 0:
-            raise ValueError(f"Bar length between '{p1}' and '{p2}' must be positive.")
+            if length <= 0:
+                raise ValueError(f"Bar length between '{p1}' and '{p2}' must be positive.")
+        else:
+            length = finite(
+                f"The length of the bar between '{p1}' and '{p2}'", length, positive=True,
+            )
 
         existing_cid = self.find_bar_length_constraint(p1, p2)
         if existing_cid is not None:
@@ -746,14 +766,18 @@ class Cadder(CadVisualizationMixin):
         value: Optional[float] = None,
         constraint_id: Optional[str] = None,
     ) -> str:
-        """Fix one coordinate of one point, at its current value by default."""
+        """Fix one coordinate of one point, at its current value by default.
+
+        A given ``value`` must be a finite number.
+        """
         if axis not in AXIS_INDEX:
             raise ValueError("axis must be 'x', 'y', or 'z'.")
         if value is None:
             value = self.point_array(point_id)[AXIS_INDEX[axis]]
+        value = finite(f"The fixed {axis} of point '{point_id}'", value)
         return self._add_constraint(
             "fixed_coordinate",
-            {"point": point_id, "axis": axis, "value": float(value)},
+            {"point": point_id, "axis": axis, "value": value},
             constraint_id, (point_id,),
         )
 
@@ -762,12 +786,24 @@ class Cadder(CadVisualizationMixin):
         point_id: str,
         value: Optional[Tuple[float, float, float]] = None,
     ) -> List[str]:
-        """Fix x, y, and z of one point; this creates three scalar constraints."""
+        """Fix x, y, and z of one point; this creates three scalar constraints.
+
+        A given ``value`` must be three finite numbers; otherwise ValueError
+        is raised and no constraint is added.
+        """
         if value is None:
             value = self.point_array(point_id)
+        try:
+            x, y, z = value
+        except (TypeError, ValueError):
+            raise ValueError(f"value must be three coordinates (x, y, z); got {value!r}.") from None
+        coordinates = [
+            finite(f"The fixed {axis} of point '{point_id}'", number)
+            for axis, number in zip("xyz", (x, y, z))
+        ]
         return [
-            self.add_fixed_coordinate_constraint(point_id, axis, value[index])
-            for axis, index in AXIS_INDEX.items()
+            self.add_fixed_coordinate_constraint(point_id, axis, number)
+            for axis, number in zip("xyz", coordinates)
         ]
 
     def add_horizontal_surface_constraint(
@@ -792,11 +828,12 @@ class Cadder(CadVisualizationMixin):
         z_value: float = 0.0,
         constraint_id: Optional[str] = None,
     ) -> str:
-        """Fix every vertex of a surface at one z value."""
+        """Fix every vertex of a surface at one z value, a finite number."""
         if len(self._surface_vertices(surface_id)) < 3:
             raise ValueError(f"Surface '{surface_id}' has fewer than 3 vertices.")
+        z_value = finite("z_value", z_value)
         return self._add_constraint(
-            "surface_z_value", {"surface": surface_id, "z_value": float(z_value)},
+            "surface_z_value", {"surface": surface_id, "z_value": z_value},
             constraint_id or f"z_value_{surface_id}",
         )
 
@@ -821,7 +858,8 @@ class Cadder(CadVisualizationMixin):
         in ``unit``; by default it is the angle the crease has now. On a model
         that is already folded, pass the flat angle, pi, to measure from the
         flat state. Unlike a cosine target, this distinguishes mountain from
-        valley folds.
+        valley folds. The angles must be finite numbers, and ``sign``, the
+        side a valley (+1) or mountain (-1) crease folds to, +1 or -1.
         """
         points = (edge_start, edge_end, point_left, point_right)
         for pid in points:
@@ -829,11 +867,14 @@ class Cadder(CadVisualizationMixin):
                 raise ValueError(f"Point '{pid}' does not exist.")
         if edge_start == edge_end:
             raise ValueError("Dihedral edge cannot have zero length.")
+        target_increment = self._angle_to_rad(finite("target_increment", target_increment), unit=unit)
+        if initial_angle is not None:
+            initial_angle = self._angle_to_rad(finite("initial_angle", initial_angle), unit=unit)
+        if isinstance(sign, bool) or sign not in (1, -1):
+            raise ValueError(f"sign must be +1 or -1; got {sign!r}.")
         current_angle = self.signed_dihedral_angle(*points)  # checks the geometry
-        initial_angle = (
-            current_angle if initial_angle is None
-            else self._angle_to_rad(initial_angle, unit=unit)
-        )
+        if initial_angle is None:
+            initial_angle = current_angle
         return self._add_constraint(
             "dihedral_signed_increment",
             {
@@ -842,7 +883,7 @@ class Cadder(CadVisualizationMixin):
                 "point_left": point_left,
                 "point_right": point_right,
                 "initial_angle": initial_angle,
-                "target_increment": self._angle_to_rad(target_increment, unit=unit),
+                "target_increment": target_increment,
                 "sign": int(sign),
                 "crease_kind": crease_kind,
             },
@@ -913,7 +954,8 @@ class Cadder(CadVisualizationMixin):
         kinds. T-junctions are looked for in the flat layout, so a folded
         model without :attr:`flat_points` is not checked for them.
         """
-        creases = self._hinge_lines(("valley", "mountain"))
+        hinges = self._hinge_lines(("valley", "mountain", "rigid"))
+        creases = {lid: hinge for lid, hinge in hinges.items() if hinge[2] != "rigid"}
         selected = list(creases) if line_ids is None else list(dict.fromkeys(line_ids))
         unknown = [lid for lid in selected if lid not in creases]
         missing = [
@@ -923,7 +965,7 @@ class Cadder(CadVisualizationMixin):
         if unknown or missing:
             # New constraints read the creases from the panels, so check first
             # that the panels are joined where they look joined.
-            self._check_joints()
+            self._check_joints(hinges)
         if unknown:
             raise ValueError(self._not_hinges(unknown, ("valley", "mountain"), "creases"))
         flat_now = not missing or self._is_flat()
@@ -1090,18 +1132,20 @@ class Cadder(CadVisualizationMixin):
             "A hinge is a line along an edge of exactly the two panels it joins."
         )
 
-    def _check_joints(self) -> None:
+    def _check_joints(self, hinges) -> None:
         """Raise ValueError where panels look joined but are not.
 
-        Two lines along one edge between two panels give that hinge two
-        kinds. A corner of one panel inside an edge of another that does not
-        have it as a corner, a T-junction, leaves the two apart there, as
-        panels are joined only at the corners they share. T-junctions are
-        looked for in the flat layout: the model's own when it lies flat,
-        otherwise its flat_points, without which they are not looked for.
+        ``hinges`` are the valley, mountain, and rigid lines between two
+        panels (see :meth:`_hinge_lines`). Two of them along one edge give
+        that hinge two kinds. A corner of one panel inside an edge of another
+        that does not have it as a corner, a T-junction, leaves the two apart
+        there, as panels are joined only at the corners they share.
+        T-junctions are looked for in the flat layout: the model's own when
+        it lies flat, otherwise its flat_points, without which they are not
+        looked for.
         """
         along_edge: Dict[frozenset, List[str]] = {}
-        for lid, (start, end, _, _) in self._hinge_lines(("valley", "mountain", "rigid")).items():
+        for lid, (start, end, _, _) in hinges.items():
             along_edge.setdefault(frozenset((start, end)), []).append(lid)
         for lids in along_edge.values():
             if len(lids) > 1:
@@ -1111,10 +1155,11 @@ class Cadder(CadVisualizationMixin):
                     f"The lines {kinds} lie along one edge, {start}-{end}: a hinge "
                     "between two panels takes one line. Keep one of them."
                 )
-        corners = {pid for sid in self.surfaces for pid in self._surface_vertices(sid)}
         if self._is_flat():
             layout = dict(zip(self._point_ids, self.coordinates[:, :2].tolist()))
-        elif corners <= self.flat_points.keys():
+        elif all(
+            pid in self.flat_points for sid in self.surfaces for pid in self._surface_vertices(sid)
+        ):
             layout = self.flat_points
         else:
             return
@@ -1155,11 +1200,15 @@ class Cadder(CadVisualizationMixin):
         )
 
     def _is_flat(self, tol: float = 1e-9) -> bool:
-        """Whether every point has the same height, as in a flat pattern."""
+        """Whether every point has the same height, as in a flat pattern.
+
+        The heights may differ by ``tol`` times the pattern's width, so the
+        test does not depend on the unit.
+        """
         if not self._point_ids:
             return True
         xyz = self.coordinates
-        extent = max(1.0, float(np.ptp(xyz[:, :2], axis=0).max()))
+        extent = float(np.ptp(xyz[:, :2], axis=0).max())
         return float(np.ptp(xyz[:, 2])) <= tol * extent
 
     # ------------------------------------------------------------
@@ -1222,7 +1271,10 @@ class Cadder(CadVisualizationMixin):
     ) -> int:
         """
         Return numerical rank of the constraint Jacobian.
+
+        ``tol``, a finite non-negative number, is the singular-value cutoff.
         """
+        tol = finite("tol", tol, nonnegative=True)
         J = self.jacobian(sparse=False)
         return int(np.linalg.matrix_rank(J, tol=tol))
 
@@ -1278,9 +1330,11 @@ class Cadder(CadVisualizationMixin):
             update_model:
                 If True, write the solved coordinates into the model.
             tol:
-                Stopping tolerance, applied as SciPy's ``ftol``, ``xtol``,
-                and ``gtol``. A compromise also drives the residuals of
-                panel rigidity down to about this value.
+                Stopping tolerance, applied as SciPy's ``ftol`` and
+                ``xtol``, and as its ``gtol`` over :attr:`reference_length`:
+                the gradient has the unit of one over a length, so the
+                test does not depend on the unit. A compromise also drives
+                the residuals of panel rigidity down to about this value.
             rank_tol:
                 Tolerance for Jacobian rank estimation.
             max_nfev:
@@ -1308,6 +1362,9 @@ class Cadder(CadVisualizationMixin):
                 The largest dimensionless residual, see :meth:`residual_vector`,
                 for which ``report.feasible`` is true.
 
+        Tolerances must be finite, ``tol`` positive, and ``max_nfev`` None
+        or a positive integer; invalid arguments raise ValueError.
+
         Returns:
             SolveReport
         """
@@ -1315,6 +1372,13 @@ class Cadder(CadVisualizationMixin):
             raise ValueError("No constraints have been added.")
         if linear_solver not in ("direct", "lsmr"):
             raise ValueError("linear_solver must be 'direct' or 'lsmr'.")
+        tol = finite("tol", tol, positive=True)
+        rank_tol = finite("rank_tol", rank_tol, nonnegative=True)
+        feasibility_tol = finite("feasibility_tol", feasibility_tol, nonnegative=True)
+        if max_nfev is not None:
+            max_nfev = integer("max_nfev", max_nfev, minimum=1)
+        x_scale = checked_x_scale(x_scale, self.num_variables)
+        gtol = tol / self.reference_length
 
         if X0 is None:
             X0 = self.coordinate_vector.copy()
@@ -1334,12 +1398,12 @@ class Cadder(CadVisualizationMixin):
             result = None
             if linear_solver == "direct":
                 result = solve_direct(
-                    fun, jac, start, tol=tol, max_nfev=budget, x_scale=x_scale,
+                    fun, jac, start, tol=tol, max_nfev=budget, x_scale=x_scale, gtol=gtol,
                 )
             if result is None:
                 result = least_squares(
                     fun, start, jac=jac,
-                    xtol=tol, ftol=tol, gtol=tol, max_nfev=budget,
+                    xtol=tol, ftol=tol, gtol=gtol, max_nfev=budget,
                     verbose=verbose, x_scale=x_scale,
                     tr_options={"atol": 1e-10, "btol": 1e-10, "maxiter": 5000},
                 )
@@ -1512,15 +1576,19 @@ class Cadder(CadVisualizationMixin):
     @staticmethod
     def _unit_vector(
         v: np.ndarray,
-        name: str = "vector",
+        name: str,
+        reference2: float,
         eps: float = 1e-12,
     ) -> np.ndarray:
-        norm = float(np.linalg.norm(v))
+        """``v`` as a unit vector; ValueError if it is no longer than ``eps``
+        times the length whose square is ``reference2``, so the test does not
+        depend on the unit."""
+        length2 = float(v @ v)
 
-        if norm < eps:
+        if not length2 > eps * eps * reference2:
             raise ValueError(f"{name} has near-zero length.")
 
-        return v / norm
+        return v / math.sqrt(length2)
 
     def _orient_flat_crease(
         self,
@@ -1543,7 +1611,8 @@ class Cadder(CadVisualizationMixin):
         toward_point = c - a
         signed_area = float(edge[0] * toward_point[1] - edge[1] * toward_point[0])
 
-        if abs(signed_area) < eps:
+        # Relative to the two lengths, so the test does not depend on the unit.
+        if not abs(signed_area) > eps * float(np.linalg.norm(edge) * np.linalg.norm(toward_point)):
             raise ValueError(
                 f"Cannot orient crease {edge_start}-{edge_end}: its panel's "
                 "point is collinear with it in the flat XY pattern."
@@ -1591,6 +1660,10 @@ class Cadder(CadVisualizationMixin):
     ) -> Tuple[str, str, str]:
         """
         Pick three non-collinear points from a surface.
+
+        The first three corners, in order, whose angle at the first of them
+        has a sine above ``eps``: a test relative to the sides, so the choice
+        does not depend on the unit.
         """
         vertices = self._surface_vertices(surface_id)
 
@@ -1599,12 +1672,9 @@ class Cadder(CadVisualizationMixin):
 
         for p1, p2, p3 in combinations(vertices, 3):
             x1 = self.point_array(p1)
-            x2 = self.point_array(p2)
-            x3 = self.point_array(p3)
-
-            area_vector = np.cross(x2 - x1, x3 - x1)
-
-            if np.linalg.norm(area_vector) > eps:
+            first, second = self.point_array(p2) - x1, self.point_array(p3) - x1
+            area = float(np.linalg.norm(np.cross(first, second)))
+            if area > eps * float(np.linalg.norm(first) * np.linalg.norm(second)):
                 return p1, p2, p3
 
         raise ValueError(f"Surface '{surface_id}' is degenerate or collinear.")

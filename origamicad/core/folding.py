@@ -14,6 +14,8 @@ from typing import TYPE_CHECKING, Literal, Optional
 
 import numpy as np
 
+from .._validation import finite, integer
+from ._direct import checked_x_scale
 from ._evaluation import CompiledConstraints
 from ._tangent import predict_dihedral_tangent
 from .cadder import Constraint
@@ -80,10 +82,7 @@ def _working_copy(model: Cadder) -> Cadder:
 
 
 def _dihedral_rad(value, unit: str, name: str) -> float:
-    try:
-        angle = float(value)
-    except (TypeError, ValueError):
-        raise ValueError(f"{name} must be a number.") from None
+    angle = finite(name, value)  # refuses booleans and text, as well as NaN
     theta = float(np.deg2rad(angle)) if unit == "deg" else angle
     if not 0.0 < theta < np.pi:
         raise ValueError(f"{name} must be between 0 and 180 degrees.")
@@ -296,7 +295,9 @@ def fold_creases(
     A model that lies flat gets :attr:`Cadder.flat_points` for the points
     without them, so the folded model can be measured from the flat state.
     Holes move with their panels. ``tol``, ``max_nfev``, ``x_scale``,
-    and ``linear_solver`` are passed to :meth:`Cadder.solve`.
+    and ``linear_solver`` are passed to :meth:`Cadder.solve`, and checked
+    as it checks them before any work is done; angles must be numbers, not
+    booleans or text.
     """
     if isinstance(steps, bool) or not isinstance(steps, Integral) or steps < 0:
         raise ValueError("steps must be a nonnegative integer.")
@@ -317,6 +318,20 @@ def fold_creases(
         raise ValueError("dihedral must name at least one crease.")
     if not model.surfaces:
         raise ValueError("The model has no panels.")
+    # The solver options are checked before any work, as Cadder.solve would.
+    if linear_solver not in ("direct", "lsmr"):
+        raise ValueError("linear_solver must be 'direct' or 'lsmr'.")
+    tol = finite("tol", tol, positive=True)
+    if max_nfev is not None:
+        max_nfev = integer("max_nfev", max_nfev, minimum=1)
+    x_scale = checked_x_scale(x_scale, model.num_variables)
+    if X0 is not None:
+        try:
+            X0 = np.array(X0, dtype=float)
+        except (TypeError, ValueError):
+            X0 = np.empty(0)
+        if X0.shape != (model.num_variables,) or not np.all(np.isfinite(X0)):
+            raise ValueError(f"X0 must be a vector of {model.num_variables} finite coordinates.")
 
     model = _working_copy(model)
     flat_start = model._is_flat()
@@ -343,10 +358,7 @@ def fold_creases(
     signs = np.array([model.constraints[cid].data["sign"] for cid in driven], dtype=float)
     final = np.array([targets_by_line[lid] for lid in creases])
     final_targets = signs * (np.pi - final)
-    start = (
-        np.asarray(X0, dtype=float).copy() if X0 is not None
-        else model.coordinate_vector.copy()
-    )
+    start = X0.copy() if X0 is not None else model.coordinate_vector.copy()
 
     def attempt(nudged):
         """Predict, refine, and return the report and the hybrid record."""
@@ -432,6 +444,7 @@ def analyze_kinematics(model: Cadder, tol: float = 1e-8) -> KinematicsAnalysis:
     count toward it, holes add nothing. The model and any previous
     SolveReport are left unchanged; no optimization is run.
     """
+    tol = finite("tol", tol, nonnegative=True)
     jacobian = model.jacobian()
     num_residuals, num_variables = jacobian.shape
     rank = (

@@ -474,6 +474,11 @@ by `model.reference_length` (the mean length of the model's bars), and a
 dihedral residual is in radians. A pattern drawn in metres folds exactly as
 the same pattern in millimetres. `report.feasible` is true when the largest
 residual is within `Cadder.solve`'s `feasibility_tol` (default `1e-6`).
+The other tests are relative too: whether a model lies flat, whether
+corners are collinear, which side a crease folds to, and the solver's
+gradient test, whose `tol` applies to the gradient times the reference
+length. A Miura-ori sheet folds to the same shape, in the same number of
+steps, whether its panels are `1e-8` or `1e9` units across.
 
 ### Rigid panels
 
@@ -842,7 +847,14 @@ The drawing arguments after `figsize` (and `view`) are keyword-only.
 0.2 accepted coordinates that were not finite, hole punches outside their
 panel, packaging holes as wide as their parallelogram's inscribed circle,
 which cut the panel in two, and any unit until a file was exported. 0.3
-raises `ValueError` for them as soon as they are given.
+raises `ValueError` for them as soon as they are given, and so for
+constraint lengths, values, and angles that are not finite numbers, a crease
+`sign` other than +1 or -1, booleans or text given as numbers (a fold angle
+of `True` or `"120"`), coordinates set to NaN through `model.points` or
+`model.coordinates`, a `tol` that is not positive, a `max_nfev` below 1, and
+an `x_scale` with the wrong number of scales. `Cadder.solve`'s gradient test
+now compares the gradient times the model's reference length with `tol`, so
+it no longer stops early on large models.
 
 0.2 measured the creases of a folded model loaded from a 3D JSON file from
 the angle it was loaded at: folding a model saved at 135 degrees to 120

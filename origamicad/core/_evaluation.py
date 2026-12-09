@@ -15,9 +15,14 @@ def _dot(a, b):
     return np.sum(a * b, axis=-1)
 
 
-def _unit_rows(v, name):
+def _unit_rows(v, name, reference):
+    """Rows of ``v`` as unit vectors, and their lengths.
+
+    A row no longer than 1e-12 times its ``reference`` length raises
+    ValueError, so the test does not depend on the unit.
+    """
     length = np.linalg.norm(v, axis=1)
-    if np.any(length < 1e-12):
+    if not np.all(length > 1e-12 * reference):
         raise ValueError(f"{name} has near-zero length.")
     return v / length[:, None], length
 
@@ -163,11 +168,15 @@ class CompiledConstraints:
     def _dihedral_geometry(self, points, group):
         if _SIGNED not in self._geometry:
             a, b, c, d = np.moveaxis(points[group["indices"]], 1, 0)
-            axis, edge_length = _unit_rows(b - a, "dihedral axis")
+            axis, edge_length = _unit_rows(b - a, "dihedral axis", self.length)
             p, q = c - a, d - a
             along_p, along_q = _dot(p, axis), _dot(q, axis)
-            u, left_length = _unit_rows(p - along_p[:, None] * axis, "projected left vector")
-            v, right_length = _unit_rows(q - along_q[:, None] * axis, "projected right vector")
+            u, left_length = _unit_rows(
+                p - along_p[:, None] * axis, "projected left vector", np.linalg.norm(p, axis=1),
+            )
+            v, right_length = _unit_rows(
+                q - along_q[:, None] * axis, "projected right vector", np.linalg.norm(q, axis=1),
+            )
             cross = np.cross(u, v)
             sine, cosine = _dot(axis, cross), _dot(u, v)
             self._geometry[_SIGNED] = (

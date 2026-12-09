@@ -67,14 +67,16 @@ def solve_direct(
     tol: float,
     max_nfev: int | None,
     x_scale: float | np.ndarray | Literal["jac"] = "jac",
+    gtol: float | None = None,
 ) -> DirectResult | None:
     """Minimize ``0.5 * ||residual(x)||^2`` from ``x0``.
 
     Each iteration factorizes the scaled normal matrix once and takes a
     Powell dogleg step inside a trust region, so a good starting point
     converges at the Gauss-Newton rate without an inner iterative solve.
-    ``tol`` is used for the same ``ftol``, ``xtol``, and ``gtol`` tests as
-    SciPy's trust-region solver, and ``x_scale`` has the same meaning.
+    ``tol`` is used for the same ``ftol`` and ``xtol`` tests as SciPy's
+    trust-region solver, and for its ``gtol`` test unless ``gtol`` is
+    given; ``x_scale`` has the same meaning.
 
     Return None when a factorization or step is not finite; the caller then
     falls back to the iterative solver from the same starting point.
@@ -82,6 +84,7 @@ def solve_direct(
     x = np.array(x0, dtype=float)
     if max_nfev is None:
         max_nfev = 100 * x.size
+    gtol = tol if gtol is None else gtol
     jac_scaling = isinstance(x_scale, str)
     if jac_scaling:
         if x_scale != "jac":
@@ -101,7 +104,7 @@ def solve_direct(
 
     while True:
         gradient = J.T @ f
-        if float(np.max(np.abs(gradient), initial=0.0)) < tol:
+        if float(np.max(np.abs(gradient), initial=0.0)) < gtol:
             status = 1
             break
         if nfev >= max_nfev:
@@ -172,6 +175,31 @@ def solve_direct(
         J = jacobian(x)
 
     return DirectResult(x=x, cost=cost, fun=f, jac=J, nfev=nfev, status=status)
+
+
+def checked_x_scale(x_scale, size: int):
+    """Return ``x_scale`` after checking it as the solvers take it.
+
+    That is "jac", or finite positive scales: one for every coordinate, or
+    one per coordinate of a vector of ``size``. Anything else raises
+    ValueError.
+    """
+    if isinstance(x_scale, str):
+        if x_scale != "jac":
+            raise ValueError(f"x_scale must be 'jac' or finite positive scales; got {x_scale!r}.")
+        return x_scale
+    try:
+        scale = np.asarray(x_scale, dtype=float)
+    except (TypeError, ValueError):
+        raise ValueError(f"x_scale must be 'jac' or finite positive scales; got {x_scale!r}.") from None
+    if scale.ndim > 1 or (scale.ndim == 1 and scale.size != size):
+        raise ValueError(
+            f"x_scale must be one scale, or {size} scales, one per coordinate; "
+            f"got {scale.size}."
+        )
+    if not (np.all(np.isfinite(scale)) and np.all(scale > 0.0)):
+        raise ValueError("x_scale must contain finite positive values.")
+    return x_scale
 
 
 def weigh_rows(matrix: csr_matrix, weights: np.ndarray) -> csr_matrix:
