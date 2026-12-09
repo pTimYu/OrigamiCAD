@@ -7,7 +7,7 @@ angles. One panel stays in place.
 
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from numbers import Integral
 from typing import TYPE_CHECKING, Literal, Optional
@@ -16,7 +16,7 @@ import numpy as np
 
 from .._validation import finite, integer
 from ._direct import checked_x_scale
-from ._evaluation import CompiledConstraints
+from ._evaluation import CompiledConstraints, holds_panels_rigid
 from ._tangent import predict_dihedral_tangent
 from .cadder import Constraint
 from .topology import connected_panels
@@ -81,6 +81,17 @@ def _working_copy(model: Cadder) -> Cadder:
     return work
 
 
+def _coordinates(values, name: str, size: int) -> np.ndarray:
+    """``values`` as a new vector of ``size`` finite coordinates, or ValueError."""
+    try:
+        vector = np.array(values, dtype=float)
+    except (TypeError, ValueError):
+        vector = np.empty(0)
+    if vector.shape != (size,) or not np.all(np.isfinite(vector)):
+        raise ValueError(f"{name} must be a vector of {size} finite coordinates.")
+    return vector
+
+
 def _dihedral_rad(value, unit: str, name: str) -> float:
     angle = finite(name, value)  # refuses booleans and text, as well as NaN
     theta = float(np.deg2rad(angle)) if unit == "deg" else angle
@@ -121,13 +132,28 @@ def _keep_flat_points(model: Cadder) -> None:
 def _creases_against_labels(model: Cadder) -> tuple[str, ...]:
     """The creases folded to the other side than their labels say.
 
-    A crease whose flat layout is unknown is left out.
+    A crease with its constraint, ``crease_<line ID>``, is measured by it,
+    all at once; any other is measured from its flat layout, and left out
+    when that is unknown.
     """
     flat_now = model._is_flat()
-    against = []
-    for line_id, (start, end, kind, (first, second)) in model._hinge_lines(
-        ("valley", "mountain")
-    ).items():
+    hinges = model._hinge_lines(("valley", "mountain"))
+    measured = [
+        lid for lid in hinges
+        if (constraint := model.constraints.get(f"crease_{lid}")) is not None
+        and constraint.kind == "dihedral_signed_increment"
+        and constraint.data.get("crease_kind") in ("valley", "mountain")
+    ]
+    against = set()
+    if measured:
+        angles = _current_dihedrals(
+            model, [f"crease_{lid}" for lid in measured], model.coordinate_vector,
+        )
+        against.update(lid for lid, angle in zip(measured, angles) if angle > np.pi + 1e-6)
+    unmeasured = set(hinges) - set(measured)
+    for line_id, (start, end, kind, (first, second)) in hinges.items():
+        if line_id not in unmeasured:
+            continue
         left = model._far_vertex(first, start, end)
         right = model._far_vertex(second, start, end)
         if not flat_now and not all(pid in model.flat_points for pid in (start, end, left)):
@@ -135,8 +161,20 @@ def _creases_against_labels(model: Cadder) -> tuple[str, ...]:
         start, end = model._orient_flat_crease(start, end, left, flat_now)
         increment = model._wrap_to_pi(model.signed_dihedral_angle(start, end, left, right) - np.pi)
         if (1.0 if kind == "valley" else -1.0) * increment < -1e-6:
-            against.append(line_id)
-    return tuple(against)
+            against.add(line_id)
+    return tuple(lid for lid in hinges if lid in against)
+
+
+def _rigidity_error(model: Cadder, coordinates: np.ndarray) -> float:
+    """How far ``coordinates`` are from keeping the panels rigid.
+
+    The largest residual of the bar lengths, panel flatness, and rigid lines
+    (see :meth:`Cadder.solve`), 0 for a model without them.
+    """
+    rigid = [c for c in model.constraints.values() if holds_panels_rigid(c)]
+    if not rigid:
+        return 0.0
+    return float(np.max(np.abs(CompiledConstraints(model, rigid).residual(coordinates))))
 
 
 def _tangent_path(model, schedule, start, driven, nudged, **options):
@@ -188,7 +226,9 @@ def _set_frame(model: Cadder, panel: str) -> None:
     shares no point with the rest, holds its first panel. A different choice
     replaces an earlier frame. The frame's constraints name their panel in
     their data, so that no constraint of the caller's is taken for one of
-    them.
+    them. Coordinates that the model's own constraints already fix, such as
+    the heights of a panel held at a height, are left to those constraints,
+    so that the frame cannot disagree with them.
     """
     chosen = [panel if panel in piece else piece[0] for piece in connected_panels(model)]
     previous = [
@@ -199,8 +239,16 @@ def _set_frame(model: Cadder, panel: str) -> None:
         return
     for cid in previous:
         del model.constraints[cid]
+    held = set()
+    for constraint in model.constraints.values():
+        if constraint.kind == "fixed_coordinate":
+            held.add((constraint.data["point"], constraint.data["axis"]))
+        elif constraint.kind == "surface_z_value":
+            held.update((pid, "z") for pid in model._surface_vertices(constraint.data["surface"]))
     for frame_panel in chosen:
         for pid, axis in _frame_coordinates(model, frame_panel):
+            if (pid, axis) in held:
+                continue
             cid = model.add_fixed_coordinate_constraint(
                 pid, axis, constraint_id=f"frame_{frame_panel}_{pid}_{axis}",
             )
@@ -234,8 +282,10 @@ def fold_creases(
     *,
     unit: Literal["deg", "rad"] = "deg",
     fixed_panel: Optional[str] = None,
+    add_constraints: Optional[Callable[[Cadder], object]] = None,
     steps: int = 3,
     X0: Optional[np.ndarray] = None,
+    guess: Optional[np.ndarray | Callable[[Cadder], np.ndarray]] = None,
     tol: float = 1e-10,
     max_nfev: Optional[int] = 5000,
     x_scale: float | np.ndarray | Literal["jac"] = "jac",
@@ -264,6 +314,13 @@ def fold_creases(
     line that is not a crease between two panels raise ValueError saying
     why (see :meth:`Cadder.add_crease_constraints`).
 
+    ``add_constraints`` lets a pattern add conditions of its own, such as
+    the heights its panels keep: it is called with the model being folded
+    after the panel and crease constraints are added and before the frame
+    is set, and the constraints it adds are kept and enforced like any
+    other. The frame leaves alone the coordinates they fix. It may raise
+    ValueError to refuse a model it cannot fold.
+
     ``model`` is not changed. ``result.model`` is a new, folded model that
     shares unchanged topology with ``model``; ``result.creases`` maps each
     driven line to its constraint ID. A folded model folds on from its
@@ -275,12 +332,20 @@ def fold_creases(
     state.
 
     With ``steps`` > 0, each driven crease's angle moves linearly from its
-    current value to its target in that many first-order steps, and a
-    nonlinear solve then refines the result. ``steps=0`` solves directly from
-    ``X0`` (by default the current coordinates); from a flat model, give a
-    folded ``X0``. The targets must suit each other, as the angles of one
-    rigid fold do; otherwise the solve ends in a least-squares compromise
-    of the crease angles and the model's other constraints, which
+    current value to its target in that many first-order steps, starting
+    from ``X0`` (by default the current coordinates), and a nonlinear solve
+    then refines the result. The steps need a sound start: when the starting
+    coordinates miss panel rigidity by more than 1e-6, or some driven
+    creases start folded against their labels, they are skipped, and
+    ``result.hybrid.fallback_reason`` says why, as it does when a step
+    fails. Without steps, the solve starts from ``guess``: coordinates, or
+    a function of the model being folded that returns them, called only
+    then; by default ``X0``. ``steps=0`` therefore solves directly; from a
+    flat model, give a folded ``guess`` or ``X0``.
+
+    The targets must suit each other, as the angles of one rigid fold do;
+    otherwise the solve ends in a least-squares compromise of the crease
+    angles and the model's other constraints, which
     ``result.report.feasible`` and ``max_abs_residual`` show. Panels stay
     rigid and flat in a compromise too (see :meth:`Cadder.solve`).
 
@@ -326,12 +391,11 @@ def fold_creases(
         max_nfev = integer("max_nfev", max_nfev, minimum=1)
     x_scale = checked_x_scale(x_scale, model.num_variables)
     if X0 is not None:
-        try:
-            X0 = np.array(X0, dtype=float)
-        except (TypeError, ValueError):
-            X0 = np.empty(0)
-        if X0.shape != (model.num_variables,) or not np.all(np.isfinite(X0)):
-            raise ValueError(f"X0 must be a vector of {model.num_variables} finite coordinates.")
+        X0 = _coordinates(X0, "X0", model.num_variables)
+    if guess is not None and not callable(guess):
+        guess = _coordinates(guess, "guess", model.num_variables)
+    if add_constraints is not None and not callable(add_constraints):
+        raise ValueError("add_constraints must be a function of the model being folded.")
 
     model = _working_copy(model)
     flat_start = model._is_flat()
@@ -353,6 +417,8 @@ def fold_creases(
             if (cid not in kept and constraint is not None
                     and constraint.kind == "dihedral_signed_increment"):
                 del model.constraints[cid]
+    if add_constraints is not None:
+        add_constraints(model)
     _set_frame(model, fixed_panel or next(iter(model.surfaces)))
 
     signs = np.array([model.constraints[cid].data["sign"] for cid in driven], dtype=float)
@@ -360,14 +426,28 @@ def fold_creases(
     final_targets = signs * (np.pi - final)
     start = X0.copy() if X0 is not None else model.coordinate_vector.copy()
 
+    def direct_start():
+        """Where the solve starts without tangent steps: ``guess``, else the start."""
+        if guess is None:
+            return start
+        if callable(guess):
+            return _coordinates(guess(model), "The guess", model.num_variables)
+        return guess.copy()
+
     def attempt(nudged):
         """Predict, refine, and return the report and the hybrid record."""
         hybrid = {
             "requested_steps": int(steps), "completed_steps": 0,
             "refinement_nfev": 0, "linear_iterations": 0, "fallback_reason": None,
         }
-        guess = None
-        if steps:
+        predicted = None
+        rigidity = _rigidity_error(model, start) if steps else 0.0
+        if rigidity > 1e-6:
+            hybrid["fallback_reason"] = (
+                "The starting coordinates do not keep the panels rigid (they miss "
+                f"by up to {rigidity:.3g}), so tangent prediction was skipped."
+            )
+        elif steps:
             start_dihedrals = _current_dihedrals(model, driven, start)
             if np.any(start_dihedrals > np.pi + 1e-9):
                 hybrid["fallback_reason"] = (
@@ -387,7 +467,7 @@ def fold_creases(
                     hybrid["completed_steps"] = completed
                     hybrid["linear_iterations"] = iterations
                     if failure is None:
-                        guess = x
+                        predicted = x
                     else:
                         hybrid["fallback_reason"] = failure
                 finally:
@@ -397,7 +477,7 @@ def fold_creases(
             model.constraints[cid].data["target_increment"] = float(target)
 
         report = model.solve(
-            X0=start if guess is None else guess,
+            X0=direct_start() if predicted is None else predicted,
             update_model=True, max_nfev=max_nfev, tol=tol, compute_rank=False,
             x_scale=x_scale, linear_solver=linear_solver,
         )

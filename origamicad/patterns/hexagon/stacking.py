@@ -43,7 +43,7 @@ def _common_surface_level(model: Cadder, surface_ids, tolerance: float, kind: Cr
     centroid_heights = []
     for surface_id in surface_ids:
         heights = np.array(
-            [model.point_array(point_id)[2] for point_id in model._surface_vertices(surface_id)],
+            [model.point_array(point_id)[2] for point_id in model.surfaces[surface_id]["vertices"]],
             dtype=float,
         )
         if float(np.ptp(heights)) > tolerance:

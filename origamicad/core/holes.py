@@ -252,15 +252,12 @@ def _placed(surface_id, frame, corners, center, diameter) -> PanelHole:
     return PanelHole(position_in_frame(frame, lifted), diameter)
 
 
-def loaded_holes(metadata: Mapping, points: Mapping, lines: Mapping, surfaces: Mapping, dimension: int):
-    """The holes of loaded data by panel, and what the reader leaves out.
+def loaded_holes(metadata: Mapping, points: Mapping, surfaces: Mapping, dimension: int) -> dict:
+    """The holes of loaded data: ``{panel ID: [PanelHole, ...]}``.
 
-    ``points`` maps point IDs to coordinates, ``lines`` line IDs to their
-    (start, end) points, and ``surfaces`` panel IDs to corner lists, all
-    already read. Each panel's ``holes`` entry is read with
-    :func:`read_holes`; holes of older files are read with
-    :func:`legacy_holes`. Return ``{panel ID: [PanelHole, ...]}`` and the
-    point and line IDs of the older files' hole outlines.
+    ``points`` maps point IDs to coordinates and ``surfaces`` panel IDs to
+    corner lists, both already read. Each panel's ``holes`` entry is read
+    with :func:`read_holes`.
     """
     table = metadata.get("surfaces", {})
     holes = {}
@@ -269,48 +266,4 @@ def loaded_holes(metadata: Mapping, points: Mapping, lines: Mapping, surfaces: M
         found = read_holes(surface_id, table.get(surface_id), corners, dimension)
         if found:
             holes[surface_id] = found
-    legacy, ring_points, ring_lines = legacy_holes(metadata, points, lines, surfaces)
-    for surface_id, rings in legacy.items():
-        corners = [points[pid] for pid in surfaces[surface_id]]
-        frame = panel_frame(surface_id, corners)
-        panel = holes.setdefault(surface_id, [])
-        panel.extend(PanelHole(position_in_frame(frame, center), diameter) for center, diameter in rings)
-        check_holes_fit(surface_id, frame, corners, panel)
-    return holes, ring_points, ring_lines
-
-
-def legacy_holes(metadata: Mapping, points: Mapping, lines: Mapping, surfaces: Mapping):
-    """Read the holes of files written before holes belonged to panels.
-
-    Those files keep each hole punch as a record in ``hole_punches`` and as
-    a ring of points ``<id>_p0``, ``<id>_p1``, ... joined by side lines,
-    listed per panel in ``surface_holes``. The arguments are as for
-    :func:`loaded_holes`. Return ``{panel ID: [(center, diameter), ...]}``
-    for the listed rings, with centers where the rings are now, and the IDs
-    of the ring points and lines, which the readers leave out. A hole punch
-    not listed for a panel stays as it is drawn: points joined by side
-    lines. A ring that is not a hole punch raises ValueError, since holes
-    are circles.
-    """
-    from .two_d_drawer import _loaded_hole_records, _loaded_surface_holes
-
-    records = {record["id"]: record for record in _loaded_hole_records(metadata.get("hole_punches", []))}
-    rings = _loaded_surface_holes(metadata.get("surface_holes", {}), surfaces, points)
-    holes, ring_points, ring_lines = {}, set(), set()
-    for surface_id, loops in rings.items():
-        for loop in loops:
-            hole_id = loop[0].rsplit("_p", 1)[0]
-            record = records.get(hole_id)
-            size = record.get("segments", len(loop)) if record is not None else 0
-            if record is None or loop != [f"{hole_id}_p{k}" for k in range(size)]:
-                raise ValueError(
-                    f"Panel '{surface_id}' has a hole outline that is not a hole punch. "
-                    "Holes are circles kept with their panel; draw other cuts with side lines."
-                )
-            ring = np.array([points[pid] for pid in loop], dtype=float)
-            holes.setdefault(surface_id, []).append((ring.mean(axis=0), float(record["diameter"])))
-            ring_points.update(loop)
-    for line_id, (start, end) in lines.items():
-        if start in ring_points and end in ring_points:
-            ring_lines.add(line_id)
-    return holes, ring_points, ring_lines
+    return holes

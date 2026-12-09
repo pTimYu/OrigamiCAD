@@ -35,13 +35,8 @@ if TYPE_CHECKING:
 
 LineKind = Literal["valley", "mountain", "side", "rigid", "construction"]
 
-# Top-level entries of the 2D JSON format. Files written before holes
-# belonged to panels also have "hole_punches" and "surface_holes", which the
-# readers turn into panel holes, and files written before "attrs" had its own
-# entry keep the entries of attrs at the top level, where they are read from.
-PATTERN_JSON_KEYS = frozenset({
-    "metadata", "points", "lines", "surfaces", "attrs", "hole_punches", "surface_holes",
-})
+# Top-level entries of the 2D JSON format; the reader refuses any other.
+PATTERN_JSON_KEYS = frozenset({"metadata", "points", "lines", "surfaces", "attrs"})
 
 # The "format" entries of the 2D and 3D JSON files' metadata.
 PATTERN_FORMAT = "OrigamiCAD 2D"
@@ -155,78 +150,26 @@ def _check_outline(surface_id, vertices, corners) -> None:
         raise ValueError(f"Panel '{surface_id}' {problem}.")
 
 
-def _loaded_surface_holes(holes, surfaces, points) -> dict:
-    """Loaded hole loops: lists of 3 or more existing points per surface."""
-    if not isinstance(holes, Mapping):
-        raise ValueError("The 'surface_holes' entry must be a JSON object.")
-    loaded = {}
-    for surface_id, loops in holes.items():
-        if surface_id not in surfaces:
-            raise ValueError(f"Holes are recorded for the missing surface {surface_id!r}.")
-        if not isinstance(loops, list):
-            raise ValueError(f"The holes of surface '{surface_id}' must be a list of loops.")
-        loaded[surface_id] = []
-        for loop in loops:
-            if (
-                not isinstance(loop, list) or len(loop) < 3
-                or not all(isinstance(pid, str) and pid in points for pid in loop)
-            ):
-                raise ValueError(
-                    f"A hole of surface '{surface_id}' needs a loop of at least 3 "
-                    "existing points."
-                )
-            loaded[surface_id].append(list(loop))
-    return loaded
+def _check_entries(metadata: Mapping, known_keys) -> None:
+    """Raise ValueError for top-level entries that are not ``known_keys``.
 
-
-def _is_number(value) -> bool:
-    return isinstance(value, (int, float)) and not isinstance(value, bool)
-
-
-def _loaded_hole_records(records) -> list[dict]:
-    """Copies of loaded hole-punch records.
-
-    Each record has a string ``id``, a ``center`` of two finite numbers, a
-    positive finite ``diameter``, and, if it has ``segments``, an integer
-    of at least 3.
+    Such entries come from another version of the format, which this one
+    does not read; reading on would drop or misread what they hold.
     """
-    if not isinstance(records, list):
-        raise ValueError("The 'hole_punches' entry must be a list.")
-    for record in records:
-        valid = isinstance(record, Mapping) and isinstance(record.get("id"), str)
-        if valid:
-            center, diameter = record.get("center"), record.get("diameter")
-            valid = (
-                isinstance(center, (list, tuple)) and len(center) == 2
-                and all(_is_number(value) and math.isfinite(value) for value in center)
-                and _is_number(diameter) and math.isfinite(diameter) and diameter > 0.0
-                and (
-                    "segments" not in record
-                    or (type(record["segments"]) is int and record["segments"] >= 3)
-                )
-            )
-        if not valid:
-            raise ValueError(
-                f"Hole punch record {record!r} needs an id, a center [x, y], a "
-                "positive diameter, and, if it has segments, at least 3 of them."
-            )
-    return copy.deepcopy(records)
+    unknown = sorted(str(key) for key in metadata if key not in known_keys)
+    if unknown:
+        raise ValueError(
+            f"The data has entries this version does not read: {', '.join(unknown)}. "
+            "It may come from another version of OrigamiCAD; draw or save it again."
+        )
 
 
-def _loaded_attrs(metadata: Mapping, known_keys) -> dict:
-    """The ``attrs`` of loaded data, as new data.
-
-    Files written before ``attrs`` had its own entry keep its entries at the
-    top level: every entry that is not one of ``known_keys``.
-    """
+def _loaded_attrs(metadata: Mapping) -> dict:
+    """The ``attrs`` entry of loaded data, as new data."""
     stored = metadata.get("attrs", {})
     if not isinstance(stored, Mapping):
         raise ValueError("The 'attrs' entry must be a JSON object.")
-    attrs = {
-        key: copy.deepcopy(value) for key, value in metadata.items() if key not in known_keys
-    }
-    attrs.update(copy.deepcopy(dict(stored)))
-    return attrs
+    return copy.deepcopy(dict(stored))
 
 
 def _loaded_flat_points(metadata: Mapping, points) -> dict:
@@ -444,8 +387,8 @@ class TwoDDrawer:
         self.lines: Dict[str, Line2D] = {}
         self.surfaces: Dict[str, Surface2D] = {}
         # Data of the pattern family that drew this pattern, such as the
-        # hexagon unit cells. It travels with the pattern through conversions,
-        # copies, and JSON files; the core does not interpret it.
+        # parameters it was drawn with. It travels with the pattern through
+        # conversions, copies, and JSON files; the core does not interpret it.
         self.attrs: dict = {}
 
         self._point_count = 0
@@ -649,14 +592,13 @@ class TwoDDrawer:
         """
         Build a 2D drawer from metadata produced by to_dict() or save_json().
 
-        The data is checked as it is read: a 3D model, coordinates that are
-        not finite numbers, unknown line kinds, references to missing
-        points or surfaces, panels that are not simple polygons (see
-        :meth:`add_surface`), and holes that do not fit in their panels
-        raise ValueError. The drawer owns copies of everything it reads, and its
-        new IDs continue after the largest ones in the data. In files
-        written before holes belonged to panels, the hole punches of panels
-        become panel holes, and their outline points and lines are left out.
+        The data is checked as it is read: a 3D model, entries the format
+        does not have, coordinates that are not finite numbers, unknown line
+        kinds, references to missing points or surfaces, panels that are not
+        simple polygons (see :meth:`add_surface`), and holes that do not fit
+        in their panels raise ValueError. The drawer owns copies of
+        everything it reads, and its new IDs continue after the largest ones
+        in the data.
         """
         info = _loaded_info(metadata)
         if info.get("dimension") == 3 or info.get("format") == MODEL_FORMAT:
@@ -664,6 +606,7 @@ class TwoDDrawer:
                 "This is a 3D model, not a 2D pattern. Load it with "
                 "Cadder.from_json() or Cadder.from_3d_metadata()."
             )
+        _check_entries(metadata, PATTERN_JSON_KEYS)
         drawer = cls(
             unit=info.get("unit", "mm"),
             point_tol=info.get("point_tol", 1e-9),
@@ -692,23 +635,16 @@ class TwoDDrawer:
             )
             drawer.surfaces[surface_id] = Surface2D(surface_id, vertices)
 
-        holes, ring_points, ring_lines = loaded_holes(
+        holes = loaded_holes(
             metadata,
             {pid: (point.x, point.y) for pid, point in drawer.points.items()},
-            {lid: (line.start, line.end) for lid, line in drawer.lines.items()},
             {sid: surface.vertices for sid, surface in drawer.surfaces.items()},
             2,
         )
         for surface_id, panel_holes in holes.items():
             drawer.surfaces[surface_id].holes = panel_holes
-        for line_id in ring_lines:
-            del drawer.lines[line_id]
-        used = {pid for surface in drawer.surfaces.values() for pid in surface.vertices}
-        used.update(pid for line in drawer.lines.values() for pid in (line.start, line.end))
-        for point_id in ring_points - used:
-            del drawer.points[point_id]
 
-        drawer.attrs = _loaded_attrs(metadata, PATTERN_JSON_KEYS)
+        drawer.attrs = _loaded_attrs(metadata)
         drawer._sync_id_counters()
 
         return drawer

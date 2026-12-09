@@ -35,6 +35,7 @@ from .two_d_drawer import (
     Point2D,
     Surface2D,
     TwoDDrawer,
+    _check_entries,
     _check_outline,
     _loaded_attrs,
     _loaded_coordinates,
@@ -170,13 +171,9 @@ class SolveReport:
     x: np.ndarray
     feasible: bool = False
 
-# Top-level entries of the 3D JSON format. Files written before holes
-# belonged to panels also have "hole_punches" and "surface_holes", which the
-# readers turn into panel holes, and files written before "attrs" had its own
-# entry keep the entries of attrs at the top level, where they are read from.
+# Top-level entries of the 3D JSON format; the reader refuses any other.
 MODEL_JSON_KEYS = frozenset({
     "metadata", "points", "lines", "surfaces", "flat_points", "layers", "attrs",
-    "hole_punches", "surface_holes",
 })
 
 
@@ -209,8 +206,8 @@ class Cadder(CadVisualizationMixin):
         self.layers: list[list[str]] = []
         self.constraints: Dict[str, Constraint] = {}
         # Data of the pattern family that made this model, such as the
-        # hexagon unit cells. It travels with the model through conversions,
-        # copies, and JSON files; the core does not interpret it.
+        # parameters it was drawn with. It travels with the model through
+        # conversions, copies, and JSON files; the core does not interpret it.
         self.attrs: dict = {}
 
         self._constraint_count = 0
@@ -265,16 +262,13 @@ class Cadder(CadVisualizationMixin):
         """
         Build a Cadder model from direct 3D metadata.
 
-        The data is checked as it is read: a 2D pattern, coordinates that are
-        not three finite numbers, unknown line kinds (a line without a kind
-        is a side line, as in 2D), references to missing points or
-        surfaces, panels that are not simple polygons in their planes (see
-        :meth:`TwoDDrawer.add_surface`), and holes that do not fit in their
-        panels raise ValueError. The model owns copies of everything it
-        reads. In files written before holes belonged to panels, the hole
-        punches of panels become panel holes, and their outline points and
-        lines are left out. Files written before ``attrs`` had its own entry
-        keep its entries at the top level, where they are read from.
+        The data is checked as it is read: a 2D pattern, entries the format
+        does not have, coordinates that are not three finite numbers,
+        unknown line kinds (a line without a kind is a side line, as in 2D),
+        references to missing points or surfaces, panels that are not simple
+        polygons in their planes (see :meth:`TwoDDrawer.add_surface`), and
+        holes that do not fit in their panels raise ValueError. The model
+        owns copies of everything it reads.
         """
         info = _loaded_info(metadata)
         if info.get("dimension") == 2 or info.get("format") == PATTERN_FORMAT:
@@ -282,6 +276,7 @@ class Cadder(CadVisualizationMixin):
                 "This is a 2D pattern, not a 3D model. Load it with "
                 "TwoDDrawer.from_json() and convert it with Cadder.from_drawer()."
             )
+        _check_entries(metadata, MODEL_JSON_KEYS)
         model = cls(unit=info.get("unit", "mm"))
 
         points = _loaded_table(metadata, "points")
@@ -299,25 +294,16 @@ class Cadder(CadVisualizationMixin):
             vertices = _loaded_vertices(surface_id, surface, model._point_index)
             _check_outline(surface_id, vertices, [model.point_array(pid) for pid in vertices])
             model.surfaces[surface_id] = {"vertices": vertices}
-        holes, ring_points, ring_lines = loaded_holes(
+        holes = loaded_holes(
             metadata,
             {pid: model.point_array(pid) for pid in model.point_ids},
-            {lid: (line["start"], line["end"]) for lid, line in model.lines.items()},
             {sid: surface["vertices"] for sid, surface in model.surfaces.items()},
             3,
         )
         for surface_id, panel_holes in holes.items():
             model.surfaces[surface_id]["holes"] = panel_holes
-        for line_id in ring_lines:
-            del model.lines[line_id]
-        used = {pid for surface in model.surfaces.values() for pid in surface["vertices"]}
-        used.update(pid for line in model.lines.values() for pid in (line["start"], line["end"]))
-        if ring_points - used:
-            model._select_points(
-                pid for pid in model.point_ids if pid not in ring_points or pid in used
-            )
         model.layers = _loaded_layers(metadata, model.surfaces)
-        model.attrs = _loaded_attrs(metadata, MODEL_JSON_KEYS)
+        model.attrs = _loaded_attrs(metadata)
 
         return model
 
@@ -325,9 +311,10 @@ class Cadder(CadVisualizationMixin):
     def from_json(cls, filename) -> "Cadder":
         """Load a model saved with :meth:`save_json`.
 
-        The file has no constraints; :func:`fold` and :func:`fold_creases`
-        add the ones they need. A 2D pattern file raises ValueError; load it
-        with ``TwoDDrawer.from_json`` and convert it with :meth:`from_drawer`.
+        The file has no constraints; :func:`fold_creases`, or the fold of a
+        pattern family built on it, adds the ones it needs. A 2D pattern
+        file raises ValueError; load it with ``TwoDDrawer.from_json`` and
+        convert it with :meth:`from_drawer`.
         """
         return cls.from_3d_metadata(read_json(filename))
 

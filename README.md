@@ -295,7 +295,8 @@ Three methods help a pattern function build and edit its pattern:
 `hex_loops` and `hex_rectangle` use only these public methods, so a new
 pattern family needs no change to the core: it adds its own module with its
 own building blocks, and any pattern folds with `fold_creases` (see
-[Any crease pattern](#any-crease-pattern)).
+[Any crease pattern](#any-crease-pattern)). The hexagon `fold` too uses only
+public core functions: it adds the hexagon's own conditions to `fold_creases`.
 
 ## Laser-cut sheet layouts
 
@@ -348,7 +349,10 @@ Run `python -m examples.mixed_pattern_sheet_dxf` to write the example to
 ## Folding kinematics
 
 `fold(model, final_dihedral)` folds a hexagon pattern, every crease to the one
-angle `final_dihedral`, and returns a `FoldResult`. `result.model` is a new,
+angle `final_dihedral`, and returns a `FoldResult`. It is `fold_creases` (see
+[Any crease pattern](#any-crease-pattern)) with every crease at that angle and
+the hexagon's own conditions: valley triangles at `valley_z` and mountain
+triangles level. `result.model` is a new,
 folded model; `result.report`, `result.constraint_info`, and `result.hybrid`
 describe the solve. The model passed in is not changed. The new model shares
 the unchanged topology (lines, surfaces, holes, and the entries of `attrs`)
@@ -428,16 +432,38 @@ the crease constraints alone, for use with `model.solve()`;
 lines from folding, and `model.add_panel_flatness_constraints()` those that
 keep panels with four or more corners flat.
 
+A pattern family's own fold builds on `fold_creases`, as the hexagon `fold`
+does, with two arguments. `add_constraints` is a function that adds the
+pattern's own conditions, such as the heights its panels keep, to the model
+being folded: it is called after the panel and crease constraints are added
+and before the frame is set, the frame leaves alone the coordinates those
+conditions fix, and it may raise `ValueError` to refuse a model. `guess` is
+where the solve starts when there are no tangent steps (`steps=0`) or they
+fail: coordinates, or a function of the model being folded that returns
+them, called only then; by default `X0`, else the current coordinates.
+
+```python
+def level_panels(model):
+    for sid in level:
+        if f"level_{sid}" not in model.constraints:  # kept when folding again
+            model.add_surface_z_value_constraint(sid, 0.0, f"level_{sid}")
+
+result = fold_creases(model, angles, add_constraints=level_panels)
+```
+
 ### Hybrid solver
 
-`fold` uses a hybrid algorithm by default: take `steps=3` tangent
-steps from the flat 180-degree coordinates toward `final_dihedral`, then refine
-the predicted coordinates with the nonlinear solver. There is no nonlinear
-starting-pose solve. Set `steps` to any nonnegative integer; `steps=0` solves
-directly at the requested angle from a height guess. Each tangent step uses
-the sparse analytic Jacobian to solve the first-order constraint equations,
-without nonlinear correction between steps. If tangent prediction fails, the
-solver falls back to the direct endpoint guess.
+`fold`, like `fold_creases`, uses a hybrid algorithm by default: take
+`steps=3` tangent steps from the flat 180-degree coordinates toward
+`final_dihedral`, then refine the predicted coordinates with the nonlinear
+solver. There is no nonlinear starting-pose solve. Set `steps` to any
+nonnegative integer; `steps=0` solves directly at the requested angle from a
+height guess. Each tangent step uses the sparse analytic Jacobian to solve the
+first-order constraint equations, without nonlinear correction between steps.
+If tangent prediction fails, the solver falls back to the direct endpoint
+guess. Prediction needs a sound start, so it is skipped when the starting
+coordinates miss panel rigidity by more than `1e-6`, or when driven creases
+start folded against their labels.
 
 `max_nfev` defaults to 5000 evaluations for final refinement.
 `result.report.nfev` counts that nonlinear stage; tangent steps are not
@@ -680,7 +706,9 @@ in files without that entry. Folded models are 3D: save them with
 `model.save_json`, load them with `Cadder.from_json`, and project them with
 `to_2d_drawer()` or `save_xy_dxf()`.
 
-The readers check the data as they read it: coordinates must be finite,
+The readers check the data as they read it: a file may hold only the
+entries of its format (`metadata`, `points`, `lines`, `surfaces`, `attrs`,
+and in 3D `flat_points` and `layers`), coordinates must be finite,
 line kinds known, lines and panels must use existing points, every panel
 must be a simple polygon, as `add_surface` requires (in a 3D file, in its
 own plane), and every hole must fit in its panel, in a 3D file also in the
@@ -698,9 +726,7 @@ lines instead.
 A 3D file also keeps `flat_points`, each point's place `[x, y]` in the flat
 pattern, so that a folded model can be folded again (see
 [Folding again at another angle](#folding-again-at-another-angle)). `attrs`
-is a file's `attrs` entry; files written before it had one keep the entries
-of `attrs` at the top level, where the readers find them. A stacked model's
-file keeps its `layers`.
+is a file's `attrs` entry. A stacked model's file keeps its `layers`.
 
 Saving makes the whole file before writing it, so data a file cannot hold,
 such as a coordinate that is not finite, raises and leaves an existing file
@@ -827,20 +853,18 @@ insertion simulation of 0.2 was removed with everything built for it:
 | `add_hole_punch(c, d, segments, hole_id, surface_id)` returned the hole ID | `add_hole_punch(c, d, surface_id)` returns the panel ID |
 
 `get_coordinate_vector()` returned a copy; `coordinate_vector` is the model's
-own storage, so add `.copy()` where code keeps the old values. JSON files
-from 0.2 load unchanged, unless they hold a problem the 0.2 readers let
-through, such as an unknown line kind or a hole of a missing panel; that now
-raises `ValueError` naming it. 2D files gain the `format`, `dimension`, and
-`rel_tol` entries in their metadata, and holes move into the entries of their
-panels.
+own storage, so add `.copy()` where code keeps the old values.
+
+0.3 does not read the JSON files of 0.2: their entries that 0.3 does not
+have, such as `hole_punches`, `surface_holes`, `hex_units`, and
+`hex_creases`, raise `ValueError`, so draw or fold the pattern again. 0.3
+files keep holes in the entries of their panels, `attrs` in its own entry,
+and the `format`, `dimension`, and `rel_tol` entries in their metadata.
 
 0.2 drew a hole punch as a ring of points `<hole_id>_p<k>` joined by side
-lines, listed in `surface_holes` and recorded in `hole_punches`. 0.3 keeps it
-as a circle of its panel, so a punched pattern has fewer points and lines,
-DXF files cut holes as circles, and `fold`'s `X0` and `x_scale` take one
-size only, without hole points. Reading a 0.2 file turns the rings of its
-panels into panel holes and leaves their points and lines out; a hole punch
-of no panel stays as the side lines it is drawn with.
+lines. 0.3 keeps it as a circle of its panel, so a punched pattern has fewer
+points and lines, DXF files cut holes as circles, and `fold`'s `X0` and
+`x_scale` take one size only, without hole points.
 
 The drawing arguments after `figsize` (and `view`) are keyword-only.
 
@@ -860,17 +884,14 @@ it no longer stops early on large models.
 the angle it was loaded at: folding a model saved at 135 degrees to 120
 degrees ended at 75 degrees and still reported success. 0.3 measures them
 from the flat pattern, which its 3D files keep as `flat_points`, and reaches
-120 degrees; a folded model from a 0.2 file has no flat coordinates and
-raises `ValueError`, so fold its pattern again instead.
+120 degrees.
 
 0.3 reads the hexagon structure from the geometry, so patterns and models
-keep no `hex_units` or `hex_creases`; a 0.2 file that has them loads with the
-two entries in `attrs`, where nothing reads them. `fold` uses the crease
+keep no `hex_units` or `hex_creases`. `fold` uses the crease
 constraints of `fold_creases`, `crease_<line ID>`, and its frame,
 `frame_<panel>_<point>_<axis>`, instead of `dihedral_signed_u*` and
 `hex_frame_*`; its `strict_unique_edges` parameter and the skipped and
-shared fields of `ConstraintInfo` are gone. JSON files keep `attrs` in an
-`attrs` entry instead of at the top level.
+shared fields of `ConstraintInfo` are gone.
 
 Residuals are dimensionless in 0.3: bar residuals are relative changes of
 length, and coordinate residuals offsets over `model.reference_length`.
@@ -938,7 +959,7 @@ origamicad/
     hexagon/
       layout.py         # unit cells, lattice points, hex_loops, hex_rectangle
       structure.py      # triangles and creases read from the geometry
-      kinematics.py     # fold(): hexagon constraints and solving
+      kinematics.py     # fold(): fold_creases with the hexagon's conditions
       cargo.py          # cargo dimensions of a folded package
       stacking.py       # hexagon layer stacks: checks and the hexagon fold
   io/                   # JSON, DXF, STL, and STEP export
