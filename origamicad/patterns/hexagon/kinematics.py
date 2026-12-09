@@ -424,8 +424,10 @@ def fold(
             for cid in driven_ids:
                 data = model.constraints[cid].data
                 data["target_increment"] = float(data["sign"] * (np.pi - start_theta))
+            # Every crease of a hexagon fold follows the same angles.
+            schedule = np.linspace(start_theta, theta, int(steps) + 1)
             prediction = predict_dihedral_tangent(
-                model, np.linspace(start_theta, theta, int(steps) + 1),
+                model, np.repeat(schedule[:, None], len(driven_ids), axis=1),
                 X0=start_coordinates, constraint_ids=driven_ids,
                 linear_tol=1e-10, maxiter=5000, x_scale=x_scale,
                 linear_solver=linear_solver,

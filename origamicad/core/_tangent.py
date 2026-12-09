@@ -38,7 +38,7 @@ class TangentPrediction:
 
 def predict_dihedral_tangent(
     model: Cadder,
-    angles_rad: Iterable[float],
+    angles_rad: Iterable[Iterable[float]],
     *,
     X0: np.ndarray | None = None,
     constraint_ids: Iterable[str] | None = None,
@@ -49,10 +49,9 @@ def predict_dihedral_tangent(
 ) -> TangentPrediction:
     """Predict coordinates along absolute unsigned dihedral angles in radians.
 
-    ``angles_rad`` is either one sequence of angles that every driven crease
-    follows, or a two-dimensional array with one row per step and one column
-    per driven crease, in the order of ``constraint_ids`` (in model order
-    when that is omitted). The first row describes ``X0`` (or the model
+    ``angles_rad`` has one row per step and one column per driven crease, in
+    the order of ``constraint_ids`` (in model order when that is omitted), so
+    each crease follows its own angles. The first row describes ``X0`` (or the model
     coordinates when omitted) and configured targets. Each driven constraint
     must use ``sign * (pi - theta)`` as its signed-increment target.
     ``constraint_ids`` selects the driven signed constraints; when omitted
@@ -87,10 +86,14 @@ def predict_dihedral_tangent(
             fixed_scale = np.broadcast_to(np.asarray(x_scale, dtype=float), x.shape)
     except (TypeError, ValueError) as error:
         raise ValueError(
-            "angles_rad and X0 must be numeric vectors, and x_scale a scalar "
-            "or one scale per coordinate."
+            "angles_rad must be a numeric array, X0 a numeric vector, and "
+            "x_scale a scalar or one scale per coordinate."
         ) from error
-    if (angles.ndim not in (1, 2) or angles.size == 0 or not np.all(np.isfinite(angles))
+    if angles.ndim != 2:
+        raise ValueError(
+            "angles_rad must have one row per step and one column per driven crease."
+        )
+    if (angles.size == 0 or not np.all(np.isfinite(angles))
             or not np.all((0 < angles[0]) & (angles[0] <= np.pi))
             or np.any((angles[1:] <= 0) | (angles[1:] >= np.pi))):
         raise ValueError(
@@ -134,9 +137,7 @@ def predict_dihedral_tangent(
     driven = [model.constraints[key] for key in signed_ids if key in selected_ids]
     if not driven:
         raise ValueError("The model must contain signed-increment dihedral constraints.")
-    if angles.ndim == 1:
-        angles = np.repeat(angles[:, None], len(driven), axis=1)
-    elif angles.shape[1] != len(driven):
+    if angles.shape[1] != len(driven):
         raise ValueError(
             f"angles_rad has {angles.shape[1]} columns, but {len(driven)} creases are driven."
         )

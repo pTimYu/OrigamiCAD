@@ -342,7 +342,8 @@ Run `python -m examples.mixed_pattern_sheet_dxf` to write the example to
 
 ## Folding kinematics
 
-`fold(model, final_dihedral)` returns a `FoldResult`. `result.model` is a new,
+`fold(model, final_dihedral)` folds a hexagon pattern, every crease to the one
+angle `final_dihedral`, and returns a `FoldResult`. `result.model` is a new,
 folded model; `result.report`, `result.constraint_info`, and `result.hybrid`
 describe the solve. The model passed in is not changed. The new model shares
 the unchanged topology (lines, surfaces, holes, and the entries of `attrs`)
@@ -366,15 +367,17 @@ angles.
 ```python
 from origamicad import Cadder, fold_creases
 
-result = fold_creases(Cadder.from_drawer(pattern), 135.0)        # every crease
-result = fold_creases(model, {"l1": 120.0, "l5": 90.0})         # chosen creases
+result = fold_creases(Cadder.from_drawer(pattern), {"l1": 120.0, "l5": 90.0})
 print(result.creases, result.report.max_abs_residual)
 ```
 
-A mapping drives only the named creases; the others turn freely, and their
-labels are then not enforced. The angles must suit each other, as those of
-one rigid fold do. For a Miura-ori vertex, for example, the two collinear
-creases fold by equal and opposite amounts. Targets that cannot close
+`dihedral` maps the line IDs of the creases to drive to their angles, each its
+own; the others turn freely, and their labels are then not enforced. The
+angles must suit each other, as those of one rigid fold do, and they seldom
+agree: for a Miura-ori vertex, for example, the two collinear creases fold by
+equal and opposite amounts, and a Miura-ori sheet cannot fold every crease to
+one angle. A pattern whose creases all fold to one angle, like the hexagon
+patterns, says so in its own fold. Targets that cannot close
 leave a least-squares compromise of the crease angles, in which panels stay
 rigid and flat (see [Rigid panels](#rigid-panels)): `result.report.success`
 only says that the optimizer stopped normally, and `result.report.feasible`
@@ -399,8 +402,9 @@ folded model folds on from the angles it has: one that `fold_creases` or
 creases from `model.flat_points`, where its points lie in the flat pattern.
 Models made with `Cadder.from_drawer` keep them, and so do the 3D JSON files
 they are saved to; a folded model without them raises `ValueError`. For the
-hexagon patterns `fold_creases(model, 135.0)` gives the same shape as
-`fold(model, 135.0)`, without the panel-height constraints. Both use the
+hexagon patterns, `fold_creases` with every valley and mountain line at 135
+degrees gives the same shape as `fold(model, 135.0)`, without the
+panel-height constraints. Both use the
 same crease constraints, `crease_<line ID>`, so each folds on from a model
 the other folded; `fold_creases` keeps the height constraints `fold` added.
 `model.add_crease_constraints()` adds
@@ -618,7 +622,7 @@ pattern is folded with `solve(model, **solve_options)`, by default
 from origamicad import stack_mixed_layers
 
 stack = stack_mixed_layers([filled, cavity], layer_counts=[4, 6],
-                           solve_options={"dihedral": angles})
+                           solve_options={"dihedral": angles})  # {line ID: angle}
 print(stack.layer_height, [i.adhesive_area for i in stack.interfaces])
 ```
 

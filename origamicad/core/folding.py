@@ -231,7 +231,7 @@ def _frame_coordinates(model: Cadder, panel: str) -> list[tuple[str, str]]:
 
 def fold_creases(
     model: Cadder,
-    dihedral: float | Mapping[str, float],
+    dihedral: Mapping[str, float],
     *,
     unit: Literal["deg", "rad"] = "deg",
     fixed_panel: Optional[str] = None,
@@ -247,9 +247,11 @@ def fold_creases(
 
     A crease is a valley or mountain line shared by two panels, and its
     dihedral angle is the angle between those panels: 180 degrees when flat.
-    ``dihedral`` is one angle for every crease, or a mapping from line IDs to
-    angles; creases left out of the mapping turn freely, and their
-    mountain/valley labels are then not enforced. The label of a driven
+    ``dihedral`` maps the line IDs of the creases to drive to their angles,
+    each its own: the angles of a rigid fold seldom agree. Creases left out
+    turn freely, and their mountain/valley labels are then not enforced. A
+    pattern whose creases all fold to one angle, like the hexagon patterns,
+    says so in its own fold. The label of a driven
     crease sets the side it folds to. A rigid line between two panels does
     not fold: it keeps the angle it has, flat in a flat pattern (see
     :meth:`Cadder.add_rigid_line_constraints`). Panels are rigid and flat
@@ -298,17 +300,17 @@ def fold_creases(
         raise ValueError("unit must be 'deg' or 'rad'.")
     if fixed_panel is not None and fixed_panel not in model.surfaces:
         raise ValueError(f"Panel '{fixed_panel}' does not exist.")
-    if isinstance(dihedral, Mapping):
-        targets_by_line = {
-            lid: _dihedral_rad(value, unit, f"dihedral[{lid!r}]")
-            for lid, value in dihedral.items()
-        }
-        if not targets_by_line:
-            raise ValueError("dihedral must name at least one crease.")
-        line_ids = list(targets_by_line)
-    else:
-        common = _dihedral_rad(dihedral, unit, "dihedral")
-        line_ids = None
+    if not isinstance(dihedral, Mapping):
+        raise ValueError(
+            "dihedral must map the line IDs of the creases to drive to their "
+            "angles, such as {'l3': 120.0}."
+        )
+    targets_by_line = {
+        lid: _dihedral_rad(value, unit, f"dihedral[{lid!r}]")
+        for lid, value in dihedral.items()
+    }
+    if not targets_by_line:
+        raise ValueError("dihedral must name at least one crease.")
     if not model.surfaces:
         raise ValueError("The model has no panels.")
 
@@ -317,7 +319,7 @@ def fold_creases(
     _keep_flat_points(model)
     model.add_panel_rigidity_constraints_from_surfaces()
     model.add_panel_flatness_constraints()
-    creases = model.add_crease_constraints(line_ids)
+    creases = model.add_crease_constraints(targets_by_line)
     if not creases:
         raise ValueError("The model has no creases between two panels.")
     held = model.add_rigid_line_constraints()
@@ -335,10 +337,7 @@ def fold_creases(
     _set_frame(model, fixed_panel or next(iter(model.surfaces)))
 
     signs = np.array([model.constraints[cid].data["sign"] for cid in driven], dtype=float)
-    final = (
-        np.full(len(driven), common) if line_ids is None
-        else np.array([targets_by_line[lid] for lid in creases])
-    )
+    final = np.array([targets_by_line[lid] for lid in creases])
     final_targets = signs * (np.pi - final)
     start = (
         np.asarray(X0, dtype=float).copy() if X0 is not None
