@@ -375,9 +375,10 @@ A mapping drives only the named creases; the others turn freely, and their
 labels are then not enforced. The angles must suit each other, as those of
 one rigid fold do. For a Miura-ori vertex, for example, the two collinear
 creases fold by equal and opposite amounts. Targets that cannot close
-leave a least-squares compromise: `result.report.success` only says that the
-optimizer stopped normally, and `result.report.feasible` whether every
-constraint holds (see [Residuals](#residuals)). With `steps=3` (the default)
+leave a least-squares compromise of the crease angles, in which panels stay
+rigid and flat (see [Rigid panels](#rigid-panels)): `result.report.success`
+only says that the optimizer stopped normally, and `result.report.feasible`
+whether every constraint holds (see [Residuals](#residuals)). With `steps=3` (the default)
 each crease moves linearly from its current angle to its target in three
 first-order steps before a nonlinear solve refines the result.
 
@@ -454,6 +455,27 @@ by `model.reference_length` (the mean length of the model's bars), and a
 dihedral residual is in radians. A pattern drawn in metres folds exactly as
 the same pattern in millimetres. `report.feasible` is true when the largest
 residual is within `Cadder.solve`'s `feasibility_tol` (default `1e-6`).
+
+### Rigid panels
+
+Panel rigidity is a hard constraint of `Cadder.solve`, and so of `fold` and
+`fold_creases`: bar lengths, the flatness of panels with four or more corners,
+and rigid lines between panels hold whether or not the other constraints can.
+Only crease angles, fixed coordinates, and surface heights give way when
+constraints conflict. The solver first solves every constraint alike, by least
+squares; a fold whose targets suit each other ends there. If that bends
+panels, it seeks the compromise again among rigid configurations: rigidity
+rows weigh 100 times more than the others, a few rounds of the method of
+multipliers move the compromise onto rigid panels, and Gauss-Newton steps on
+the rigidity rows alone remove what is left, down to about `tol` (`1e-10`).
+Where rigidity is well conditioned, as for a Miura-ori sheet asked to fold
+every crease to one angle, the result is the least-squares compromise of the
+other constraints among rigid configurations, the same in any unit. Near a
+configuration with self-stress, such as a symmetric fold pulled out of shape
+by a conflicting fixed point, rigidity is ill conditioned, and the last steps
+can leave the compromise a little short of the best one. Bar lengths that
+conflict with each other cannot all hold; when rigidity misses by more than
+`feasibility_tol`, `report.message` says so.
 
 ### Initial guess
 
@@ -569,8 +591,9 @@ height = calculate_cargo_height(l=15.0, theta=135.0)
 `minimum_panel_clearance(model)` returns a `PanelClearance` with the smallest
 gap between panels that do not share an edge (`gap`), the pair it occurs at
 (`closest_pair`), and whether any panels pass through each other (`clipping`).
-Panels may be concave, and holes are open: a panel may pass through another's
-hole. It also unpacks like a tuple:
+Panels may be concave. Holes are ignored here: a panel counts as solid across
+its holes, so one passing through another's hole counts as clipping. It also
+unpacks like a tuple:
 
 ```python
 from origamicad import minimum_panel_clearance
@@ -716,10 +739,11 @@ Panel rigidity uses combinations of vertices within each panel, deduplicated
 by unordered endpoint IDs. Bar lengths hold a panel with four or more corners
 only to second order out of its plane, so a corner can leave the plane by
 about the square root of the residual while every bar keeps its length.
-`fold_creases` therefore also holds each corner beyond the first three in
-the panel's plane (`add_panel_flatness_constraints`); the hexagon `fold` does
-not need this, because the triangles around every parallelogram keep it
-flat. The plan preserves the first constraint ID and
+`fold_creases` and the hexagon `fold` therefore also hold each corner beyond
+the first three in the panel's plane (`add_panel_flatness_constraints`). In
+a fold whose targets suit each other the triangles around every
+parallelogram would keep it flat anyway, but a compromise could bend it.
+The plan preserves the first constraint ID and
 insertion order. A temporary index of existing bar constraints handles repeated
 setup and conflicting reference lengths. Plans contain connectivity rather
 than coordinates or angle targets: folding reuses them, while edits to public
@@ -815,7 +839,11 @@ Residuals are dimensionless in 0.3: bar residuals are relative changes of
 length, and coordinate residuals offsets over `model.reference_length`.
 Code that compared `residual_vector()` or `max_abs_residual` with lengths
 compares them with these now; `report.feasible` says whether every
-constraint holds. `TwoDDrawer.add_parallelogram` is `add_quadrilateral`, and
+constraint holds. Constraints that cannot all hold no longer bend panels:
+panel rigidity is a hard constraint, and the hexagon `fold` adds the
+`flat_<panel>_<point>` constraints of `fold_creases`, so its models have
+one more constraint per parallelogram. `TwoDDrawer.add_parallelogram` is
+`add_quadrilateral`, and
 `minimum_panel_clearance`, `analyze_kinematics`, and the generic stacking
 functions are imported from `origamicad`; `origamicad.patterns` no longer
 lists the hexagon functions, which come from `origamicad.patterns.hexagon`.

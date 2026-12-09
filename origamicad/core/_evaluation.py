@@ -26,6 +26,28 @@ def _wrap(angle):
     return (angle + np.pi) % (2.0 * np.pi) - np.pi
 
 
+# When a solve's constraints conflict, the compromise is sought again with
+# panel rigidity held (see _direct.solve_holding_rigid), its rows weighing
+# this many times more than the others: enough that a Gauss-Newton step
+# nearly keeps panels rigid, little enough that the panel strain the step
+# makes at second order does not stall the trust region.
+RIGID_WEIGHT = 100.0
+
+
+def holds_panels_rigid(constraint) -> bool:
+    """Whether a constraint is part of panel rigidity, which solves hold exactly.
+
+    These are bar lengths, the flatness of panels with four or more corners,
+    and rigid lines between panels.
+    """
+    if constraint.kind == "bar_length":
+        return True
+    data = constraint.data
+    return constraint.kind == _SIGNED and (
+        "flat_panel" in data or data.get("crease_kind") == "rigid"
+    )
+
+
 def reference_length(model) -> float:
     """The length that coordinate residuals are measured in.
 
@@ -55,7 +77,8 @@ class CompiledConstraints:
     Every constraint kind is evaluated as one array operation per kind.
     Residuals are dimensionless: a bar's is the relative change of its
     length, a coordinate residual is divided by :func:`reference_length`,
-    and a dihedral residual is in radians.
+    and a dihedral residual is in radians. ``rigid`` marks the rows of panel
+    rigidity (see :func:`holds_panels_rigid`).
     """
 
     def __init__(self, model, constraints=None):
@@ -66,10 +89,12 @@ class CompiledConstraints:
         self.n_vars = 3 * len(self.point_ids)
         # Per kind: (row, point or coordinate indices, target, initial angle).
         records = defaultdict(list)
+        rigid_rows = []
         row = 0
         constraints = model.constraints.values() if constraints is None else constraints
         for constraint in constraints:
             kind, data = constraint.kind, constraint.data
+            first_row = row
             if kind == "fixed_coordinate":
                 column = 3 * point_index[data["point"]] + AXIS_INDEX[data["axis"]]
                 records["fixed"].append((row, [column], data["value"], 0.0))
@@ -99,7 +124,11 @@ class CompiledConstraints:
                 row += 1
             else:
                 raise ValueError(f"Unknown constraint kind '{kind}'.")
+            if holds_panels_rigid(constraint):
+                rigid_rows.extend(range(first_row, row))
         self.n_rows = row
+        self.rigid = np.zeros(row, dtype=bool)
+        self.rigid[rigid_rows] = True
         self.groups = {
             kind: {
                 "rows": np.array([entry[0] for entry in entries], dtype=int),

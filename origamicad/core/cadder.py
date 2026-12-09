@@ -14,8 +14,8 @@ from scipy.sparse import csr_matrix
 
 from .._json import read_json
 from .._units import length_unit
-from ._direct import solve_direct
-from ._evaluation import AXIS_INDEX, CompiledConstraints, reference_length
+from ._direct import solve_direct, solve_holding_rigid
+from ._evaluation import AXIS_INDEX, RIGID_WEIGHT, CompiledConstraints, reference_length
 from .holes import (
     HOLE_SEGMENTS,
     Hole,
@@ -146,9 +146,10 @@ class SolveReport:
 
     ``success`` says that the optimizer stopped normally, ``feasible`` that
     every constraint holds: the largest dimensionless residual is within the
-    solve's ``feasibility_tol``. Targets that cannot all hold, such as crease
-    angles of no rigid fold, end in a least-squares compromise that succeeds
-    but is not feasible.
+    solve's ``feasibility_tol``. Panels stay rigid in any case. Targets that
+    cannot all hold with rigid panels, such as crease angles of no rigid
+    fold, end in a least-squares compromise of the other constraints that
+    succeeds but is not feasible.
     """
 
     success: bool
@@ -1170,6 +1171,20 @@ class Cadder(CadVisualizationMixin):
         """
         Solve the nonlinear constraint system ``residual_vector(X) = 0``.
 
+        Panel rigidity is a hard constraint: bar lengths, the flatness of
+        panels, and rigid lines between panels hold whether or not the
+        other constraints can. All constraints are first solved alike, by
+        least squares. If that bends panels, the constraints cannot all
+        hold with rigid panels, and the compromise is sought again among
+        rigid configurations: rigidity rows weigh 100 times more than the
+        others, and a few rounds add their multipliers (the method of
+        multipliers), which ends at the least-squares compromise of the
+        other constraints where rigidity is well conditioned. Gauss-Newton
+        steps on the rigidity rows alone then remove what panel strain is
+        left, down to about ``tol``. Near a configuration with self-stress,
+        where rigidity is ill conditioned, those steps can leave the
+        compromise a little short of the best one.
+
         Args:
             X0:
                 Initial guess. If None, use current model coordinates.
@@ -1177,7 +1192,8 @@ class Cadder(CadVisualizationMixin):
                 If True, write the solved coordinates into the model.
             tol:
                 Stopping tolerance, applied as SciPy's ``ftol``, ``xtol``,
-                and ``gtol``.
+                and ``gtol``. A compromise also drives the residuals of
+                panel rigidity down to about this value.
             rank_tol:
                 Tolerance for Jacobian rank estimation.
             max_nfev:
@@ -1227,42 +1243,54 @@ class Cadder(CadVisualizationMixin):
             # Looked up on every call so an instrumented residual_vector is used.
             return self.residual_vector(X)
 
-        with builder.compiled():
+        def minimize(fun, jac, start, budget):
             result = None
             if linear_solver == "direct":
                 result = solve_direct(
-                    residual, builder.build, X0,
-                    tol=tol, max_nfev=max_nfev, x_scale=x_scale,
+                    fun, jac, start, tol=tol, max_nfev=budget, x_scale=x_scale,
                 )
             if result is None:
                 result = least_squares(
-                    residual, X0, jac=builder.build,
-                    xtol=tol, ftol=tol, gtol=tol, max_nfev=max_nfev,
+                    fun, start, jac=jac,
+                    xtol=tol, ftol=tol, gtol=tol, max_nfev=budget,
                     verbose=verbose, x_scale=x_scale,
                     tr_options={"atol": 1e-10, "btol": 1e-10, "maxiter": 5000},
                 )
-            residuals = self.residual_vector(result.x)
+            return result
 
-        rank = mobility = -1
-        if compute_rank:
-            # The solver already evaluated this Jacobian at the solution.
-            rank = int(np.linalg.matrix_rank(result.jac.toarray(), tol=rank_tol))
-            mobility = self.num_variables - rank
+        with builder.compiled():
+            rigid = builder._compiled.rigid
+            x, nfev, result = solve_holding_rigid(
+                minimize, residual, builder.build, X0, rigid,
+                weight=RIGID_WEIGHT, tol=tol, max_nfev=max_nfev, x_scale=x_scale,
+            )
+            residuals = self.residual_vector(x)
+            rank = mobility = -1
+            if compute_rank:
+                rank = int(np.linalg.matrix_rank(builder.build(x).toarray(), tol=rank_tol))
+                mobility = self.num_variables - rank
 
         if update_model:
-            self.coordinate_vector = result.x
+            self.coordinate_vector = x
 
+        message = str(result.message)
+        rigidity = float(np.max(np.abs(residuals[rigid]), initial=0.0))
+        if result.success and rigidity > feasibility_tol:
+            message += (
+                " Panels are not rigid: their bar lengths, flatness, and rigid "
+                f"lines miss by up to {rigidity:.3g}."
+            )
         max_abs_residual = float(np.max(np.abs(residuals))) if residuals.size else 0.0
         return SolveReport(
             success=bool(result.success),
-            message=str(result.message),
-            nfev=int(result.nfev),
-            cost=float(result.cost),
+            message=message,
+            nfev=nfev,
+            cost=0.5 * float(residuals @ residuals),
             residual_norm=float(np.linalg.norm(residuals)),
             max_abs_residual=max_abs_residual,
             rank=rank,
             mobility=mobility,
-            x=result.x.copy(),
+            x=x.copy(),
             feasible=max_abs_residual <= feasibility_tol,
         )
 

@@ -76,6 +76,7 @@ def _add_hexagon_constraints(
         )
 
     model.add_panel_rigidity_constraints_from_surfaces()
+    model.add_panel_flatness_constraints()
     existing = set(model.constraints)
     creases = model.add_crease_constraints()
     created = [cid for cid in creases.values() if cid not in existing]
@@ -315,9 +316,11 @@ def fold(
     joins a triangle and a parallelogram, and a triangle's creases give its
     kind. Every crease gets the constraint ``crease_<line ID>`` of
     :meth:`Cadder.add_crease_constraints`, all at one angle; panels are
-    rigid; the fixed triangle, by default the first valley triangle, holds
-    the frame; valley triangles sit at ``valley_z`` and mountain triangles
-    stay level. ``print_metadata_summary`` prints the structure.
+    rigid and flat (see :meth:`Cadder.add_panel_flatness_constraints`), a
+    hard constraint that any compromise keeps (see :meth:`Cadder.solve`);
+    the fixed triangle, by default the first valley triangle, holds the
+    frame; valley triangles sit at ``valley_z`` and mountain triangles stay
+    level. ``print_metadata_summary`` prints the structure.
 
     The fold uses hybrid tangent/nonlinear steps. ``steps`` is a nonnegative
     integer, defaulting to 3. Positive values take ``steps`` equal tangent

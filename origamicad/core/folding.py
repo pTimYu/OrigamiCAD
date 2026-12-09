@@ -274,8 +274,10 @@ def fold_creases(
     nonlinear solve then refines the result. ``steps=0`` solves directly from
     ``X0`` (by default the current coordinates); from a flat model, give a
     folded ``X0``. The targets must suit each other, as the angles of one
-    rigid fold do; otherwise the solve ends in a least-squares compromise,
-    which ``result.report.feasible`` and ``max_abs_residual`` show.
+    rigid fold do; otherwise the solve ends in a least-squares compromise
+    of the crease angles and the model's other constraints, which
+    ``result.report.feasible`` and ``max_abs_residual`` show. Panels stay
+    rigid and flat in a compromise too (see :meth:`Cadder.solve`).
 
     Starting exactly flat is a branch point: driving some creases can fold
     the others against their labels, as when a straight crease line folds

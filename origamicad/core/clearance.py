@@ -162,10 +162,8 @@ def _triangle_distance(first, second) -> tuple[float, bool]:
 
 
 def _surface_triangles(model: Cadder, surface_id: str) -> list[np.ndarray]:
-    """The triangles of one panel, concave or not, without its holes."""
-    return list(panel_triangles(
-        surface_id, model._corners(surface_id), model._hole_outlines(surface_id),
-    ))
+    """The triangles of one panel, concave or not. Its holes are covered."""
+    return list(panel_triangles(surface_id, model._corners(surface_id)))
 
 
 def _box_distances(lower_a, upper_a, lower_b, upper_b) -> np.ndarray:
@@ -208,7 +206,7 @@ def minimum_panel_clearance(model: Cadder) -> PanelClearance:
     are excluded because their edge contact is intentional.  Panels sharing
     only one vertex are still tested for transverse intersection; their
     permanent point contact is omitted only from the minimum-gap statistic.
-    Panels may be concave, and their holes are open.
+    Panels may be concave. Holes count as solid panel.
 
     Returns a :class:`PanelClearance` with ``gap``, ``closest_pair`` (two
     surface IDs, or None), and ``clipping``. It also unpacks as
