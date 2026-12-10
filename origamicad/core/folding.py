@@ -8,6 +8,7 @@ angles. One panel stays in place.
 from __future__ import annotations
 
 from collections.abc import Callable, Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from numbers import Integral
 from typing import TYPE_CHECKING, Literal, Optional
@@ -61,22 +62,14 @@ class CreaseFoldResult:
     against_labels: tuple[str, ...] = ()
 
 
-# Folding changes the data of these constraints in place (new targets and
-# heights), so a working copy gets its own copies of them.
-_RETARGETED = ("dihedral_signed_increment", "surface_z_value")
-
-
 def _working_copy(model: Cadder) -> Cadder:
-    """A copy that a fold may change. Unchanged topology stays shared.
-
-    The copy owns its coordinates and its constraint dictionary; only the
-    constraints a fold retargets are copied. Copying the whole model with
-    ``copy.deepcopy`` would take longer than the fold itself.
-    """
+    """Own the coordinates and constraints, sharing only unchanged topology."""
     work = model._copy_with_own_points()
+    # Rebuild the frame after the pattern callback has set its own constraints.
     work.constraints = {
-        cid: Constraint(c.id, c.kind, dict(c.data)) if c.kind in _RETARGETED else c
+        cid: Constraint(c.id, c.kind, deepcopy(c.data))
         for cid, c in model.constraints.items()
+        if not (c.kind == "fixed_coordinate" and "frame" in c.data)
     }
     return work
 
@@ -231,14 +224,6 @@ def _set_frame(model: Cadder, panel: str) -> None:
     so that the frame cannot disagree with them.
     """
     chosen = [panel if panel in piece else piece[0] for piece in connected_panels(model)]
-    previous = [
-        cid for cid, constraint in model.constraints.items()
-        if constraint.kind == "fixed_coordinate" and "frame" in constraint.data
-    ]
-    if {model.constraints[cid].data["frame"] for cid in previous} == set(chosen):
-        return
-    for cid in previous:
-        del model.constraints[cid]
     held = set()
     for constraint in model.constraints.values():
         if constraint.kind == "fixed_coordinate":

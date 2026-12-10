@@ -18,6 +18,7 @@ import numpy as np
 
 from .._json import json_ready, write_json
 from .._validation import finite
+from ..core.holes import polygon_normal
 from ..core.triangulation import panel_triangles
 from ._units import length_unit, mm_per_unit
 
@@ -124,7 +125,7 @@ def save_stl(
     name = _safe_name(solid_name)
     lines = [f"solid {name}"]
     for triangle in _mesh_triangles(model, thickness):
-        normal = _triangle_normal(triangle)
+        normal = polygon_normal(triangle, "STL triangle")
         lines.append(
             "  facet normal "
             f"{_number(normal[0])} {_number(normal[1])} {_number(normal[2])}"
@@ -485,7 +486,7 @@ def _step_panel_representation(
     solids = []
     half = 0.5 * thickness
     for surface_id, _, polygon, _ in panels:
-        normal = _polygon_normal(polygon)
+        normal = polygon_normal(polygon)
         top = polygon + half * normal
         bottom = polygon - half * normal
         coordinates = np.vstack((top, bottom))
@@ -664,7 +665,7 @@ def _shell_geometry(
         face_names.append(surface_id)
 
         inner_indices = []
-        normal = _polygon_normal(polygon)
+        normal = polygon_normal(polygon)
         for hole_point_ids, hole_polygon in hole_loops:
             if len(hole_point_ids) != len(hole_polygon):
                 raise ValueError(
@@ -676,7 +677,7 @@ def _shell_geometry(
                     f"Hole in {surface_id!r} is not coplanar with its panel."
                 )
 
-            if float(np.dot(_polygon_normal(hole_polygon), normal)) < 0.0:
+            if float(np.dot(polygon_normal(hole_polygon), normal)) < 0.0:
                 hole_point_ids = tuple(reversed(hole_point_ids))
                 hole_polygon = hole_polygon[::-1]
 
@@ -733,7 +734,7 @@ def _merge_coplanar_faces(
             neighbors[first].append(second)
             neighbors[second].append(first)
 
-    normals = [_polygon_normal(coordinates[loop]) for loop in face_indices]
+    normals = [polygon_normal(coordinates[loop]) for loop in face_indices]
     all_vertices = [
         coordinates[outer + [vertex for loop in holes for vertex in loop]]
         for outer, holes in zip(face_indices, face_inner_indices)
@@ -783,7 +784,7 @@ def _merge_coplanar_faces(
         # The STEP writer derives the merged face's plane from its outer loop.
         polygon = coordinates[boundary[0]]
         try:
-            merged_normal = _polygon_normal(polygon)
+            merged_normal = polygon_normal(polygon)
         except ValueError:
             continue
         if any(
@@ -892,7 +893,7 @@ def _mesh_triangles(model, thickness: float) -> list[np.ndarray]:
             triangles.extend(faces)
             continue
 
-        normal = _polygon_normal(polygon)
+        normal = polygon_normal(polygon)
         half = 0.5 * thickness
         triangles.extend(faces + half * normal)
         triangles.extend((faces - half * normal)[:, [0, 2, 1]])
@@ -909,25 +910,6 @@ def _mesh_triangles(model, thickness: float) -> list[np.ndarray]:
     return triangles
 
 
-def _polygon_normal(polygon: np.ndarray) -> np.ndarray:
-    normal = np.zeros(3, dtype=float)
-    for index, point in enumerate(polygon):
-        next_point = polygon[(index + 1) % len(polygon)]
-        normal += np.cross(point, next_point)
-    magnitude = float(np.linalg.norm(normal))
-    if magnitude < 1e-12:
-        raise ValueError("Cannot export a degenerate panel with zero area.")
-    return normal / magnitude
-
-
-def _triangle_normal(triangle: np.ndarray) -> np.ndarray:
-    normal = np.cross(triangle[1] - triangle[0], triangle[2] - triangle[0])
-    magnitude = float(np.linalg.norm(normal))
-    if magnitude < 1e-12:
-        raise ValueError("Cannot export a degenerate triangle with zero area.")
-    return normal / magnitude
-
-
 def _safe_name(name: str) -> str:
     cleaned = re.sub(r"[^A-Za-z0-9_.-]+", "_", str(name)).strip("_")
     return cleaned or "OrigamiCAD"
@@ -935,9 +917,7 @@ def _safe_name(name: str) -> str:
 
 def _number(value: float) -> str:
     value = float(value)
-    if abs(value) < 5e-15:
-        value = 0.0
-    return f"{value:.15g}"
+    return "0" if value == 0.0 else repr(value).removesuffix(".0")
 
 
 def _step_number(value: float) -> str:
@@ -1009,7 +989,7 @@ class _StepFile:
     def direction(self, vector) -> str:
         vector = np.asarray(vector, dtype=float)
         magnitude = float(np.linalg.norm(vector))
-        if magnitude < 1e-12:
+        if not magnitude > 0.0:
             raise ValueError("Cannot create STEP geometry from a zero-length edge.")
         values = ",".join(_step_number(value) for value in vector / magnitude)
         return self.add(f"DIRECTION('',({values}))")
@@ -1087,7 +1067,7 @@ class _StepFile:
             face_names,
         ):
             polygon = coordinates[indices]
-            normal = _polygon_normal(polygon)
+            normal = polygon_normal(polygon)
             reference = polygon[1] - polygon[0]
             axis = self.add(
                 "AXIS2_PLACEMENT_3D("

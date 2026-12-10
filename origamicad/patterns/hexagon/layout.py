@@ -2,7 +2,6 @@ from __future__ import annotations
 
 import re
 from collections import Counter
-from contextlib import contextmanager
 from typing import NamedTuple
 
 import numpy as np
@@ -17,13 +16,6 @@ class _Cell(NamedTuple):
 
     triangles: list[SurfaceID]
     parallelograms: list[SurfaceID]
-
-
-@contextmanager
-def _building(pattern: TwoDDrawer):
-    """One layout operation: indexed and all or nothing, as a batch."""
-    with pattern.batch():
-        yield
 
 
 def _coordinate(name: str, value) -> Coordinate:
@@ -184,26 +176,9 @@ def add_hex_unit_cell(
     """
     l = finite("l", l, positive=True)
     start_point = _coordinate("start_point", start_point)
-    with _building(pattern):
+    with pattern.batch():
         cell = _draw_unit_cell(pattern, start_point, l, _next_cell_number(pattern), reverse)
     return [*cell.triangles, *cell.parallelograms]
-
-
-def _quad_coordinate_signatures(
-    start_point: Coordinate,
-    l: float,
-) -> list[tuple[tuple[float, float], ...]]:
-    """Return the six rounded quad signatures from one coordinate table."""
-    mid_coords, side_coords = _unit_coordinates(start_point, l)
-    return [
-        tuple(sorted((round(float(x), 10), round(float(y), 10)) for x, y in (
-            mid_coords[index],
-            mid_coords[(index + 1) % 6],
-            side_coords[(2 * index + 2) % 12],
-            side_coords[2 * index + 1],
-        )))
-        for index in range(6)
-    ]
 
 
 def _validate_hole_punch_diameter(
@@ -223,65 +198,39 @@ def _validate_hole_punch_diameter(
     return value
 
 
+def _punch_quad(pattern: TwoDDrawer, surface_id: SurfaceID, diameter: float) -> None:
+    corners = [pattern.points[pid] for pid in pattern.surfaces[surface_id].vertices]
+    center = (sum(p.x for p in corners) / 4, sum(p.y for p in corners) / 4)
+    pattern.add_hole_punch(center=center, diameter=diameter, surface_id=surface_id)
+
+
 def _add_packaging_hole_punches(
     pattern: TwoDDrawer,
     units_by_cell: dict[tuple[int, int], _Cell],
-    cell_start_points: dict[tuple[int, int], Coordinate],
     draw_cell: np.ndarray,
-    l: float,
     outer_diameter: float,
     cavity_diameter: float,
-    cavity_holes_enabled: bool,
 ) -> None:
     """Add hole punches to boundary parallelograms of a packaging grid."""
     if outer_diameter == 0 and cavity_diameter == 0:
         return
 
-    cell_signatures = {
-        cell: _quad_coordinate_signatures(start_point, l)
-        for cell, start_point in cell_start_points.items()
-    }
-    quad_locations: dict[
-        tuple[tuple[float, float], ...],
-        list[tuple[int, int]],
-    ] = {}
-    for cell, signatures in cell_signatures.items():
-        for signature in signatures:
-            quad_locations.setdefault(signature, []).append(cell)
-
-    for cell, unit in units_by_cell.items():
-        for quad_index, surface_id in enumerate(unit.parallelograms):
-            signature = cell_signatures[cell][quad_index]
-            peer_cells = [
-                peer_cell
-                for peer_cell in quad_locations[signature]
-                if peer_cell != cell
-            ]
-
-            if any(peer_cell in units_by_cell for peer_cell in peer_cells):
-                continue
-
-            cavity_boundary = any(
-                not bool(draw_cell[peer_cell])
-                for peer_cell in peer_cells
-            )
-            if cavity_boundary:
-                if not cavity_holes_enabled:
+    rows, cols = draw_cell.shape
+    for (row, col), unit in units_by_cell.items():
+        # The six quads face these neighbors clockwise from the top.
+        # Odd columns sit one row lower relative to their neighbors.
+        upper = row - 1 + col % 2
+        neighbors = ((row - 1, col), (upper, col + 1), (upper + 1, col + 1),
+                     (row + 1, col), (upper + 1, col - 1), (upper, col - 1))
+        for surface_id, (r, c) in zip(unit.parallelograms, neighbors):
+            if 0 <= r < rows and 0 <= c < cols:
+                if draw_cell[r, c]:
                     continue
                 diameter = cavity_diameter
             else:
                 diameter = outer_diameter
-            if diameter == 0:
-                continue
-
-            surface = pattern.surfaces[surface_id]
-            center_x = sum(pattern.points[pid].x for pid in surface.vertices) / 4
-            center_y = sum(pattern.points[pid].y for pid in surface.vertices) / 4
-            pattern.add_hole_punch(
-                center=(center_x, center_y),
-                diameter=diameter,
-                surface_id=surface_id,
-            )
+            if diameter:
+                _punch_quad(pattern, surface_id, diameter)
 
 
 def _rotate_packaging_to_horizon(
@@ -366,7 +315,7 @@ def hex_rectangle(
         raise ValueError("alpha and beta must be positive wall thicknesses.")
 
     pattern = TwoDDrawer(unit=unit)
-    with _building(pattern):
+    with pattern.batch():
         num_cols = 2 * alpha + gamma
         num_rows = 2 * beta + delta
 
@@ -407,19 +356,10 @@ def hex_rectangle(
         _add_packaging_hole_punches(
             pattern,
             units_by_cell,
-            cell_start_points,
             draw_cell,
-            l,
             outer_hole_diameter,
-            cavity_hole_diameter,
-            cavity_holes_enabled=any(
-                (
-                    enable_left_open,
-                    enable_right_open,
-                    enable_top_open,
-                    enable_bot_open,
-                )
-            ),
+            cavity_hole_diameter if any((enable_left_open, enable_right_open,
+                                         enable_top_open, enable_bot_open)) else 0.0,
         )
 
         if rotate_cavity_to_horizon:
@@ -487,7 +427,7 @@ def hex_loops(
     )
 
     pattern = TwoDDrawer(unit=unit)
-    with _building(pattern):
+    with pattern.batch():
         x0, y0 = start_point
         h: float = float(l * np.sqrt(3) / 2)
 
@@ -556,15 +496,7 @@ def hex_loops(
             for surface_id in outer_quad_ids:
                 if surface_id not in pattern.surfaces:
                     continue
-                vertices = pattern.surfaces[surface_id].vertices
-                pattern.add_hole_punch(
-                    center=(
-                        sum(pattern.points[pid].x for pid in vertices) / 4,
-                        sum(pattern.points[pid].y for pid in vertices) / 4,
-                    ),
-                    diameter=outer_hole_diameter,
-                    surface_id=surface_id,
-                )
+                _punch_quad(pattern, surface_id, outer_hole_diameter)
     return pattern
 
 

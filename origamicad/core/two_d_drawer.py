@@ -24,6 +24,7 @@ from .holes import (
     position_in_frame,
     read_holes,
 )
+from .topology import canonical_panel_cycle
 from .triangulation import outline_problem
 
 if TYPE_CHECKING:
@@ -570,7 +571,7 @@ class TwoDDrawer:
                     tol = base + rel * max(abs(a.x), abs(a.y), abs(b.x), abs(b.y))
                     entries.append(_line_entry(lid, a, b, tol))
         for sid, surface in self.surfaces.items():
-            surface_index.setdefault(self._canonical_surface_key(surface.vertices), sid)
+            surface_index.setdefault(canonical_panel_cycle(surface.vertices), sid)
         # Cells as wide as the tolerance of the point farthest from the origin.
         magnitude = max(
             (max(abs(point.x), abs(point.y)) for point in points.values()), default=0.0,
@@ -714,17 +715,6 @@ class TwoDDrawer:
         return tuple(sorted((start, end)))
 
     @staticmethod
-    def _canonical_surface_key(vertices: List[str]) -> Tuple[str, ...]:
-        """
-        Return an order-independent key for a surface.
-
-        Example:
-            ["p0", "p1", "p2"] and ["p2", "p0", "p1"]
-            are treated as the same surface.
-        """
-        return tuple(sorted(vertices))
-
-    @staticmethod
     def _resolve_overlapped_line_kind(
         existing_kind: LineKind,
         new_kind: LineKind,
@@ -836,19 +826,18 @@ class TwoDDrawer:
 
     def find_surface_by_vertices(self, vertices: List[str]) -> Optional[str]:
         """
-        Find an existing surface with the same vertex set.
-
-        The vertex order does not matter.
+        Find an existing surface with the same boundary, starting at any
+        corner and proceeding in either direction.
 
         Returns:
             Existing surface ID if found; otherwise None.
         """
-        target_key = self._canonical_surface_key(vertices)
+        target_key = canonical_panel_cycle(vertices)
         if self._geometry_indexes is not None:
             return self._geometry_indexes[1].get(target_key)
 
         for sid, surface in self.surfaces.items():
-            surface_key = self._canonical_surface_key(surface.vertices)
+            surface_key = canonical_panel_cycle(surface.vertices)
 
             if surface_key == target_key:
                 return sid
@@ -1160,6 +1149,12 @@ class TwoDDrawer:
 
         self._check_line_kind(boundary_kind)
 
+        problem = outline_problem(
+            [(self.points[pid].x, self.points[pid].y) for pid in vertices], vertices,
+        )
+        if problem is not None:
+            raise ValueError(f"The panel {list(vertices)} {problem}.")
+
         existing_surface_id = self.find_surface_by_vertices(vertices)
 
         if existing_surface_id is not None:
@@ -1167,12 +1162,6 @@ class TwoDDrawer:
                 self._add_boundary_lines(vertices, boundary_kind)
 
             return existing_surface_id
-
-        problem = outline_problem(
-            [(self.points[pid].x, self.points[pid].y) for pid in vertices], vertices,
-        )
-        if problem is not None:
-            raise ValueError(f"The panel {list(vertices)} {problem}.")
 
         # A boundary line that is refused takes the new panel away with it.
         with self._all_or_nothing():
@@ -1184,7 +1173,7 @@ class TwoDDrawer:
 
             self.surfaces[surface_id] = Surface2D(surface_id, list(vertices))
             if self._geometry_indexes is not None:
-                self._geometry_indexes[1][self._canonical_surface_key(vertices)] = surface_id
+                self._geometry_indexes[1][canonical_panel_cycle(vertices)] = surface_id
             if auto_boundary:
                 self._add_boundary_lines(vertices, boundary_kind)
 

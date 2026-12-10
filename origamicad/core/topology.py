@@ -30,6 +30,16 @@ def surface_topology(owner):
     )
 
 
+def canonical_panel_cycle(vertices) -> tuple[str, ...]:
+    """A panel's distinct corner IDs in a common starting position and winding."""
+    corners = tuple(vertices)
+    if not corners:
+        return ()
+    start = corners.index(min(corners))
+    forward = corners[start:] + corners[:start]
+    return min(forward, forward[:1] + forward[:0:-1])
+
+
 def panels_by_edge(owner) -> dict:
     """The panels along each panel edge: {frozenset of its two corners: [panel IDs]}."""
     panels_of_edge: dict[frozenset, list] = {}

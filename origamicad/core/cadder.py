@@ -25,6 +25,7 @@ from .holes import (
     hole_outline,
     loaded_holes,
     panel_frame,
+    polygon_normal,
     position_in_frame,
 )
 from .jacobian import JacobianBuilder
@@ -928,7 +929,8 @@ class Cadder(CadVisualizationMixin):
         x-y layout: the model's own when it lies flat, otherwise its
         :attr:`flat_points`, which a model made from a pattern keeps. A
         folded model without them raises ValueError. Existing constraints
-        under these IDs are kept as they are. ``line_ids`` limits the
+        keep their target dihedral; changing a valley line to a mountain
+        (or vice versa) reverses its target increment. ``line_ids`` limits the
         creases; naming a line that is not such a crease raises ValueError,
         which says why: it is a side or rigid line, or an edge of one panel,
         of none, or of three or more.
@@ -973,8 +975,8 @@ class Cadder(CadVisualizationMixin):
         result = {}
         for lid in selected:
             cid = f"crease_{lid}"
+            start, end, kind, (first, second) = creases[lid]
             if cid not in self.constraints:
-                start, end, kind, (first, second) = creases[lid]
                 left = self._far_vertex(first, start, end)
                 right = self._far_vertex(second, start, end)
                 start, end = self._orient_flat_crease(start, end, left, flat_now)
@@ -987,6 +989,13 @@ class Cadder(CadVisualizationMixin):
                     self.constraints[cid].data["target_increment"] = self._wrap_to_pi(
                         self.signed_dihedral_angle(start, end, left, right) - np.pi
                     )
+            else:
+                data = self.constraints[cid].data
+                old_kind = data.get("crease_kind")
+                if old_kind in ("valley", "mountain") and old_kind != kind:
+                    data["crease_kind"] = kind
+                    data["sign"] = 1 if kind == "valley" else -1
+                    data["target_increment"] = -data["target_increment"]
             result[lid] = cid
         return result
 
@@ -1167,24 +1176,24 @@ class Cadder(CadVisualizationMixin):
         )
 
     def _far_vertex(self, surface_id: str, start: str, end: str) -> str:
-        """The vertex of a panel farthest from the line through one of its edges.
+        """The farthest corner on the material side of a panel edge.
 
-        Of corners equally far, as the two of a parallelogram are, the first
-        in the panel's order is chosen, so the choice does not depend on
-        rounding, or on the unit.
+        A concave panel can wrap around the line of an edge. Its winding
+        gives the inward direction there, even on a folded model. The first
+        corner in panel order breaks ties, as for a parallelogram.
         """
-        a, b = self.point_array(start), self.point_array(end)
-        direction = (b - a) / np.linalg.norm(b - a)
-        candidates = [pid for pid in self._surface_vertices(surface_id) if pid not in (start, end)]
-        distances = [
-            float(np.linalg.norm(np.cross(direction, self.point_array(pid) - a)))
-            for pid in candidates
-        ]
-        farthest = max(distances)
-        return next(
-            pid for pid, distance in zip(candidates, distances)
-            if distance >= farthest * (1.0 - 1e-9)
-        )
+        vertices = self._surface_vertices(surface_id)
+        if len(vertices) == 3:
+            return next(pid for pid in vertices if pid not in (start, end))
+        xyz = self._corners(surface_id)
+        i, j = vertices.index(start), vertices.index(end)
+        if (i + 1) % len(vertices) != j:
+            i, j = j, i
+        normal = polygon_normal(xyz, f"Panel '{surface_id}'")
+        inward = np.cross(normal, xyz[j] - xyz[i])
+        distances = (xyz - xyz[i]) @ inward
+        farthest = np.max(distances)
+        return vertices[np.flatnonzero(distances >= farthest * (1.0 - 1e-9))[0]]
 
     def _is_flat(self, tol: float = 1e-9) -> bool:
         """Whether every point has the same height, as in a flat pattern.

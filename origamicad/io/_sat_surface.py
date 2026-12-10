@@ -11,6 +11,7 @@ from ezdxf.math import Vec3
 from ezdxf.render import MeshBuilder
 from shapely.geometry import Polygon
 
+from ..core.holes import panel_frame
 from ._units import mm_per_unit
 
 
@@ -30,25 +31,18 @@ class _PreciseSatExporter(sat.SatExporter):
 
 def _face_normal(coordinates: np.ndarray, outer: list[int], holes: list[list[int]]) -> np.ndarray:
     """Check the polygon and its holes in the plane of the panel."""
-    origin = coordinates[outer[0]]
+    origin, first, second, normal = panel_frame("SAT face", coordinates[outer])
     boundaries = [coordinates[loop] - origin for loop in (outer, *holes)]
     for boundary in boundaries:
         edges = np.roll(boundary, -1, axis=0) - boundary
         if np.any(np.linalg.norm(edges, axis=1) == 0):
             raise ValueError("SAT face boundary contains a zero-length edge.")
 
-    outline = boundaries[0]
-    normal = np.cross(outline, np.roll(outline, -1, axis=0)).sum(axis=0)
-    magnitude = np.linalg.norm(normal)
-    if magnitude == 0:
-        raise ValueError("SAT face has zero area.")
-    normal /= magnitude
     if any(np.max(np.abs(boundary @ normal)) > _PLANAR_TOLERANCE_MM for boundary in boundaries):
         raise ValueError("SAT export requires planar panels and hole boundaries.")
 
-    u_axis = outline[1] / np.linalg.norm(outline[1])
-    basis = np.column_stack((u_axis, np.cross(normal, u_axis)))
-    polygon = Polygon(outline @ basis, [boundary @ basis for boundary in boundaries[1:]])
+    basis = np.column_stack((first, second))
+    polygon = Polygon(boundaries[0] @ basis, [boundary @ basis for boundary in boundaries[1:]])
     if not polygon.is_valid:
         raise ValueError("SAT face has an invalid outer boundary or hole.")
     return normal
@@ -66,22 +60,21 @@ def write_sat_surface(
     if not np.isfinite(points).all():
         raise ValueError("SAT vertices must have finite coordinates.")
 
-    normals = [
-        _face_normal(points, outer, holes)
-        for outer, holes in zip(outer_loops, inner_loops)
-    ]
     mesh = MeshBuilder()
     mesh.vertices = [Vec3(point) for point in points]
     mesh.faces = outer_loops
     builder = PolyhedronFaceBuilder(mesh)
+    builder.normals = [
+        Vec3(_face_normal(points, outer, holes))
+        for outer, holes in zip(outer_loops, inner_loops)
+    ]
     builder.double_sided = True
     faces = builder.acis_faces()
     if len(faces) != len(outer_loops):
         raise ValueError("SAT export could not construct every panel face.")
 
     shell = Shell()
-    for face, normal, holes in zip(faces, normals, inner_loops):
-        face.surface.normal = Vec3(normal)
+    for face, holes in zip(faces, inner_loops):
         for hole in holes:
             face.append_loop(builder.make_loop(hole[::-1]))
         shell.append_face(face)

@@ -246,7 +246,9 @@ point is that point (defaults `1e-9` and `1e-12`): `point_tol` is a distance
 in the pattern's unit, and the `rel_tol` part grows with the distance from the
 origin, as floating-point rounding does, so a pattern drawn far from the
 origin merges the points it computes twice just as one at the origin does.
-Repeated lines and panels merge as well. A panel must be a simple polygon:
+Repeated lines and panels merge as well. Two panels match when their corners
+follow the same boundary, starting anywhere and traveling in either direction.
+A panel must be a simple polygon:
 `add_surface` raises `ValueError` for corners that are collinear, so that
 the panel has no area, and for an outline that crosses or touches itself; a
 straight corner, on the line between its neighbours, is fine. Panels are
@@ -357,8 +359,8 @@ folded model; `result.report`, `result.constraint_info`, and `result.hybrid`
 describe the solve. The model passed in is not changed. The new model shares
 the unchanged topology (lines, surfaces, holes, and the entries of `attrs`)
 with it, so treat that topology as read-only, or work on `model.copy()`, an
-independent copy. Only the coordinates and the constraints that folding
-retargets are copied, which takes about 0.3 % of the time of the fold itself.
+independent copy. Each fold owns its coordinates and constraints, so a
+pattern callback can retarget a constraint without changing the input model.
 `fold` prints nothing unless you pass `verbose=True`.
 
 ### Any crease pattern
@@ -660,8 +662,10 @@ that lie level at its lowest and highest heights (`contact_panels(model)`,
 `panel_levels(model)`). Even layers keep their orientation; odd layers are
 reflected in height and exchange their mountain and valley lines, so each
 layer's top panels meet those of the layer above and its bottom panels those
-of the layer below. Contacts are matched by geometry, so a layer with a cavity
-bonds to the matching part of a filled layer. Given 2D patterns, the reference
+of the layer below. Contact panels match when their boundary corners follow
+the same outline within the stacking tolerance. The adhesive area excludes
+holes in either face and counts overlapping openings once. A layer with a
+cavity bonds to the matching part of a filled layer. Given 2D patterns, the reference
 pattern is folded with `solve(model, **solve_options)`, by default
 `fold_creases`, and the others, subsets of it, take its folded geometry.
 

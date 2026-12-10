@@ -13,12 +13,14 @@ from __future__ import annotations
 
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
+import math
 from typing import TYPE_CHECKING, Any, Literal, Optional
 
 import numpy as np
 from scipy.spatial import cKDTree
 
 from .._validation import finite, integer
+from .topology import canonical_panel_cycle
 
 if TYPE_CHECKING:
     from .cadder import Cadder
@@ -34,6 +36,8 @@ class LayerInterfaceResult:
     ``contact_side`` names the panels that meet, as both layers have them
     before the stack reflects the odd one: the top panels when the lower
     layer is even, the bottom panels when it is odd.
+    ``adhesive_area`` is the matched area covered by material on both sides,
+    excluding the union of their hole punches.
     """
 
     lower_layer: int
@@ -191,15 +195,15 @@ def _inherit_folded_geometry(
         point.x, point.y, point.z = reference_point.x, reference_point.y, reference_point.z
 
     reference_surface_keys = {
-        frozenset(reference_model._surface_vertices(surface_id))
+        canonical_panel_cycle(reference_model._surface_vertices(surface_id))
         for surface_id in reference_model.surfaces
     }
     for surface_id in subset_model.surfaces:
-        mapped_vertices = frozenset(
+        mapped_vertices = [
             point_mapping[point_id]
             for point_id in subset_model._surface_vertices(surface_id)
-        )
-        if mapped_vertices not in reference_surface_keys:
+        ]
+        if canonical_panel_cycle(mapped_vertices) not in reference_surface_keys:
             raise ValueError(
                 "The subset pattern has no reference-panel match for surface "
                 f"{surface_id!r}."
@@ -208,29 +212,56 @@ def _inherit_folded_geometry(
     return subset_model
 
 
-def _surface_coordinates(model: Cadder, surface_id: str) -> np.ndarray:
-    return np.asarray(
-        [model.point_array(point_id) for point_id in model._surface_vertices(surface_id)],
-        dtype=float,
-    )
-
-
 def _polygon_area(coordinates: np.ndarray) -> float:
     """The area of a planar polygon in 3D, from its Newell normal."""
     offsets = coordinates - coordinates[0]
     return 0.5 * float(np.linalg.norm(np.cross(offsets, np.roll(offsets, -1, axis=0)).sum(axis=0)))
 
 
-def _unordered_vertex_error(first: np.ndarray, second: np.ndarray) -> float:
+def _boundary_error(first: np.ndarray, second: np.ndarray, tolerance: float) -> float:
+    """Smallest maximum corner distance over cyclic alignments in either winding."""
     if first.shape != second.shape:
-        return float("inf")
-    distances = np.linalg.norm(first[:, None, :] - second[None, :, :], axis=2)
-    return float(
-        max(
-            np.max(np.min(distances, axis=0)),
-            np.max(np.min(distances, axis=1)),
-        )
+        return math.inf
+    indices = np.arange(len(first))
+    starts = np.flatnonzero(np.linalg.norm(second - first[0], axis=1) <= tolerance)
+    best = math.inf
+    for start in starts:
+        for step in (1, -1):
+            aligned = second[(start + step * indices) % len(first)]
+            best = min(best, float(np.max(np.linalg.norm(first - aligned, axis=1))))
+    return best
+
+
+def _circle_overlap(r: float, s: float, distance: float) -> float:
+    """Common area of two circular punches at the given center distance."""
+    if distance >= r + s:
+        return 0.0
+    if distance <= abs(r - s):
+        return math.pi * min(r, s) ** 2
+    # The common chord divides the lens into a circular segment of each disk.
+    offset = 0.5 * (distance + (r - s) * (r + s) / distance)
+    half_chord = math.sqrt(max(0.0, (r - offset) * (r + offset)))
+    area = 0.0
+    for radius, chord_offset in ((r, offset), (s, distance - offset)):
+        angle = 2.0 * math.atan2(half_chord, chord_offset)
+        area += 0.5 * radius ** 2 * (angle - math.sin(angle))
+    return area
+
+
+def _punch_area(assembly: Cadder, lower_id: str, upper_id: str) -> float:
+    """Area of the union of both sets of holes on a level contact face."""
+    lower, upper = (
+        [(hole["center"][:2], 0.5 * hole["diameter"]) for hole in assembly._hole_records(sid)]
+        for sid in (lower_id, upper_id)
     )
+    # Holes on one face cannot overlap, so each cross-face intersection
+    # was counted exactly twice in the sum of the individual areas.
+    total = sum(math.pi * radius ** 2 for _, radius in lower + upper)
+    common = sum(
+        _circle_overlap(r, s, math.dist(a, b))
+        for a, r in lower for b, s in upper
+    )
+    return total - common
 
 
 def _interface_diagnostics(
@@ -246,7 +277,7 @@ def _interface_diagnostics(
 
     available_lower = set(lower_surface_ids)
     lower_coordinates = {
-        surface_id: _surface_coordinates(assembly, f"layer_{lower_index}::{surface_id}")
+        surface_id: assembly._corners(f"layer_{lower_index}::{surface_id}")
         for surface_id in lower_surface_ids
     }
     lower_ids = list(lower_coordinates)
@@ -262,28 +293,22 @@ def _interface_diagnostics(
     adhesive_area = 0.0
 
     for upper_surface_id in sorted(upper_surface_ids):
-        upper_coordinates = _surface_coordinates(
-            assembly, f"layer_{upper_index}::{upper_surface_id}",
-        )
+        upper_id = f"layer_{upper_index}::{upper_surface_id}"
+        upper_coordinates = assembly._corners(upper_id)
         best_lower_id = None
         best_error = float("inf")
         # A vertex match within tolerance requires both coordinate bounds to
-        # agree within tolerance. Keep the original set order for tie breaking.
+        # agree within tolerance. Keep the panel order for tie breaking.
         upper_bounds = np.array((upper_coordinates.min(axis=0), upper_coordinates.max(axis=0)))
-        candidate_ids = {
-            lower_ids[index]
-            for index in np.flatnonzero(np.all(
-                np.abs(lower_bounds - upper_bounds) <= bound_tolerance,
-                axis=(1, 2),
-            ))
-        }
-
-        for lower_surface_id in lower_surface_ids:
-            if lower_surface_id not in candidate_ids or lower_surface_id not in available_lower:
+        candidates = np.flatnonzero(np.all(
+            np.abs(lower_bounds - upper_bounds) <= bound_tolerance, axis=(1, 2),
+        ))
+        for index in candidates:
+            lower_surface_id = lower_ids[index]
+            if lower_surface_id not in available_lower:
                 continue
-            error = _unordered_vertex_error(
-                lower_coordinates[lower_surface_id],
-                upper_coordinates,
+            error = _boundary_error(
+                lower_coordinates[lower_surface_id], upper_coordinates, tolerance,
             )
             if error < best_error:
                 best_error = error
@@ -295,7 +320,8 @@ def _interface_diagnostics(
 
         available_lower.remove(best_lower_id)
         matched_errors.append(best_error)
-        adhesive_area += _polygon_area(upper_coordinates)
+        lower_id = f"layer_{lower_index}::{best_lower_id}"
+        adhesive_area += _polygon_area(upper_coordinates) - _punch_area(assembly, lower_id, upper_id)
 
     return LayerInterfaceResult(
         lower_layer=lower_index,

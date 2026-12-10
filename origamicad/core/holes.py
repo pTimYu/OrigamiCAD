@@ -54,6 +54,17 @@ def _lifted(points) -> np.ndarray:
     return xyz
 
 
+def polygon_normal(corners: np.ndarray, name: str = "Polygon") -> np.ndarray:
+    """Unit Newell normal of an ordered 3D boundary, relative to its own size."""
+    offsets = corners - corners[0]
+    normal = np.cross(offsets[1:-1], offsets[2:]).sum(axis=0)
+    twice_area = float(np.linalg.norm(normal))
+    extent_squared = float(np.max(np.einsum("ij,ij->i", offsets, offsets)))
+    if not twice_area > 1e-12 * extent_squared:
+        raise ValueError(f"{name} has no area.")
+    return normal / twice_area
+
+
 def panel_frame(surface_id: str, corners) -> tuple[np.ndarray, ...]:
     """Origin, first axis, second axis, and normal of a panel's frame.
 
@@ -67,11 +78,7 @@ def panel_frame(surface_id: str, corners) -> tuple[np.ndarray, ...]:
     origin = xyz[0]
     offsets = xyz - origin
     extent = float(np.max(np.linalg.norm(offsets, axis=1)))
-    normal = np.cross(offsets, np.roll(offsets, -1, axis=0)).sum(axis=0)
-    twice_area = float(np.linalg.norm(normal))
-    if not (extent > 0.0 and twice_area > 1e-12 * extent * extent):
-        raise ValueError(f"Panel '{surface_id}' has no area.")
-    normal = normal / twice_area
+    normal = polygon_normal(xyz, f"Panel '{surface_id}'")
     edge = offsets[1] - (offsets[1] @ normal) * normal
     length = float(np.linalg.norm(edge))
     if not length > 1e-12 * extent:
