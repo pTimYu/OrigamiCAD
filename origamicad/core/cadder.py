@@ -1484,6 +1484,41 @@ class Cadder(CadVisualizationMixin):
 
         save_json(self, filename)
 
+    def to_fold(
+        self,
+        *,
+        title: Optional[str] = None,
+        author: Optional[str] = None,
+        description: Optional[str] = None,
+    ) -> dict:
+        """Return the model as FOLD data, a new dictionary.
+
+        See :func:`origamicad.io.model_to_fold`.
+        """
+        from ..io.fold_export import model_to_fold
+
+        return model_to_fold(self, title=title, author=author, description=description)
+
+    def save_fold(
+        self,
+        filename: str,
+        *,
+        title: Optional[str] = None,
+        author: Optional[str] = None,
+        description: Optional[str] = None,
+    ):
+        """Save the model as a FOLD file, the format origami software shares.
+
+        A model that lies flat is written as its crease pattern. A folded
+        model is written as its crease pattern, from :attr:`flat_points`,
+        with each crease's fold angle, followed by a folded frame with the
+        3D coordinates. Hole punches are left out. See
+        :func:`origamicad.io.model_to_fold` for the details.
+        """
+        from ..io.fold_export import save_fold
+
+        return save_fold(self, filename, title=title, author=author, description=description)
+
     def save_stl(self, filename: str, thickness: float = 0.0) -> None:
         """Save panel geometry as an ASCII STL mesh."""
         from ..io.cad_export import save_stl
@@ -1531,7 +1566,7 @@ class Cadder(CadVisualizationMixin):
         *,
         separate_layer_parts: bool = False,
     ) -> None:
-        """Export JSON, STL, STEP, or ACIS SAT based on the filename extension."""
+        """Export JSON, FOLD, STL, STEP, or ACIS SAT based on the filename extension."""
         from ..io.cad_export import save_cad
 
         save_cad(
@@ -1618,6 +1653,27 @@ class Cadder(CadVisualizationMixin):
             return edge_end, edge_start
 
         return edge_start, edge_end
+
+    def _flat_increment(
+        self,
+        edge_start: str,
+        edge_end: str,
+        left_point: str,
+        right_point: str,
+        flat_now: bool,
+    ) -> float:
+        """How far a hinge is folded from flat, signed, in radians.
+
+        ``left_point`` and ``right_point`` lie on the two panels the hinge
+        joins, off the hinge. The hinge is oriented by the flat layout (see
+        :meth:`_orient_flat_crease`), so the angle is positive when the
+        panels fold up, toward +z of the flat pattern, as a valley crease
+        does, and negative for a mountain crease, whatever the panels'
+        winding. It is the change ``sign * (pi - dihedral)`` that a crease
+        constraint drives.
+        """
+        start, end = self._orient_flat_crease(edge_start, edge_end, left_point, flat_now)
+        return self._wrap_to_pi(self.signed_dihedral_angle(start, end, left_point, right_point) - np.pi)
 
     def _surface_vertices(self, surface_id: str) -> List[str]:
         """

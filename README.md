@@ -2,7 +2,7 @@
 
 OrigamiCAD is a small Python toolkit for drawing 2D origami crease patterns,
 solving folded 3D kinematic configurations, projecting them back to 2D, and
-exporting JSON, DXF, STL, or STEP files. Its kinematics are those of rigid
+exporting JSON, FOLD, DXF, STL, or STEP files. Its kinematics are those of rigid
 folding: panels do not stretch or bend, so behavior that needs deformation,
 such as snap-through, is outside its scope.
 
@@ -734,7 +734,7 @@ is a file's `attrs` entry. A stacked model's file keeps its `layers`.
 
 Saving makes the whole file before writing it, so data a file cannot hold,
 such as a coordinate that is not finite, raises and leaves an existing file
-as it was. The JSON, STL, STEP, SAT, and DXF writers all work this way.
+as it was. The JSON, FOLD, STL, STEP, SAT, and DXF writers all work this way.
 Saving JSON also refuses what the readers would refuse, such as a line to a
 point removed by a direct edit, so every saved file can be read back. DXF
 export raises `ValueError` for an unknown line kind, so a misspelled crease
@@ -743,6 +743,67 @@ is never cut as a side line.
 `unit` is checked when a pattern or model is made and kept as its
 abbreviation: `TwoDDrawer(unit="millimeter").unit` is `"mm"`, and
 `TwoDDrawer(unit="furlong")` raises `ValueError`.
+
+### FOLD files
+
+[FOLD](https://edemaine.github.io/fold/doc/spec.html) is the JSON format
+that origami software, such as Origami Simulator, ORIPA, Oriedita, and
+Rabbit Ear, reads. `pattern.save_fold(path)` and `model.save_fold(path)`
+write one, `to_fold()` returns the same data as a new dictionary, and
+`model.save_cad(path)` writes one for a `.fold` path. The optional `title`,
+`author`, and `description` become the file's own. OrigamiCAD writes FOLD
+files but does not read them.
+
+```python
+from origamicad import Cadder
+from origamicad.patterns.hexagon import fold, hex_rectangle
+
+folded = fold(Cadder.from_drawer(hex_rectangle()), final_dihedral=135.0).model
+folded.save_fold("hexagon.fold", title="Hexagon at 135 degrees")
+```
+
+A file holds the material: every panel is a face and every panel side an
+edge. A face lists its corners counterclockwise in the flat pattern, so its
+normal points up, toward +z, the side valleys fold to. A pattern, or a model
+that lies flat, is one frame, its crease pattern. A folded model is two: its
+crease pattern, from its `flat_points`, with each crease's fold angle in
+`edges_foldAngle`, which Origami Simulator folds to, and in `file_frames`
+the folded frame, which takes everything else from the crease pattern and
+gives the 3D coordinates.
+
+| Panel side | Line along it | `edges_assignment` | `edges_foldAngle` |
+|---|---|---|---|
+| of one panel | any, or none | `B`, boundary | 0 |
+| between two panels | valley or mountain | `V` or `M` | its fold angle |
+| between two panels | rigid | `F`, a crease held flat | 0 |
+| between two panels | side | `C`, a cut | 0 |
+| between two panels | none, or construction | `U`, a free hinge | 0 |
+
+A fold angle is the change from flat in degrees: a crease at the dihedral
+angle θ has 180 − θ, positive for a valley and negative for a mountain, so
+every crease of the hexagon above has 45 or −45. A crease folded to the
+side opposite its label (see `result.against_labels` in
+[Any crease pattern](#any-crease-pattern)) is assigned the side it folded
+to. A line belongs to a side when it runs between the side's two corners.
+Construction lines, lines along no panel side, and points that no panel
+uses are left out.
+
+FOLD has no circles, so the files leave hole punches out and write punched
+panels whole. Save the holes as DXF, STL, STEP, SAT, or JSON.
+
+Lengths keep the unit when FOLD has it (`mm`, `cm`, `m`, `in`) and are
+written in millimetres otherwise. The IDs of the points, lines, and panels
+are kept in `vertices_origamicad:id`, `edges_origamicad:id` (`null` for a
+side without a line), and `faces_origamicad:id`, `attrs` in
+`frame_origamicad:attrs`, and a stacked model's layer of each face in
+`faces_origamicad:layer`; other software ignores these entries. A stack's
+crease pattern places every layer's pattern where it lies flat, so the
+layers overlap there.
+
+A model without panels, a side of three or more panels, two panels on one
+side of their shared side in the flat pattern, the T-junctions and doubled
+hinges that `fold_creases` refuses, and a folded model without
+`flat_points` raise `ValueError`, as does anything `save_json` refuses.
 
 ## Hexagon structure
 
@@ -966,8 +1027,9 @@ origamicad/
       kinematics.py     # fold(): fold_creases with the hexagon's conditions
       cargo.py          # cargo dimensions of a folded package
       stacking.py       # hexagon layer stacks: checks and the hexagon fold
-  io/                   # JSON, DXF, STL, and STEP export
+  io/                   # JSON, FOLD, DXF, STL, and STEP export
     cad_export.py       # JSON, STL, and STEP export of 3D models
+    fold_export.py      # FOLD export of patterns and models
     dxf_export.py       # DXF export of 2D patterns
     sheet_layout.py     # pattern nesting and sheet DXF export
 ```

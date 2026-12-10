@@ -1592,6 +1592,41 @@ class TwoDDrawer:
 
         return save_dxf(self._data(attrs=False), filename, **options)
 
+    def to_fold(
+        self,
+        *,
+        title: Optional[str] = None,
+        author: Optional[str] = None,
+        description: Optional[str] = None,
+    ) -> dict:
+        """Return the pattern as FOLD data, a new dictionary.
+
+        See :func:`origamicad.io.pattern_to_fold`.
+        """
+        from ..io.fold_export import pattern_to_fold
+
+        return pattern_to_fold(self, title=title, author=author, description=description)
+
+    def save_fold(
+        self,
+        filename: str,
+        *,
+        title: Optional[str] = None,
+        author: Optional[str] = None,
+        description: Optional[str] = None,
+    ):
+        """Save the pattern as a FOLD file, the format origami software shares.
+
+        The file holds one frame, the crease pattern: every panel a face and
+        every panel side an edge, assigned by the line along it. Hole
+        punches are left out. ``title``, ``author``, and ``description``
+        are written as the file's own. See
+        :func:`origamicad.io.model_to_fold` for the details.
+        """
+        from ..io.fold_export import save_fold
+
+        return save_fold(self, filename, title=title, author=author, description=description)
+
     # ------------------------------------------------------------
     # Drawing
     # ------------------------------------------------------------

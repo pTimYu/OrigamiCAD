@@ -151,8 +151,7 @@ def _creases_against_labels(model: Cadder) -> tuple[str, ...]:
         right = model._far_vertex(second, start, end)
         if not flat_now and not all(pid in model.flat_points for pid in (start, end, left)):
             continue
-        start, end = model._orient_flat_crease(start, end, left, flat_now)
-        increment = model._wrap_to_pi(model.signed_dihedral_angle(start, end, left, right) - np.pi)
+        increment = model._flat_increment(start, end, left, right, flat_now)
         if (1.0 if kind == "valley" else -1.0) * increment < -1e-6:
             against.add(line_id)
     return tuple(lid for lid in hinges if lid in against)

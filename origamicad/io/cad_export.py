@@ -299,10 +299,11 @@ def save_cad(
     *,
     separate_layer_parts: bool = False,
 ) -> Path:
-    """Select JSON, STL, STEP, or ACIS SAT export by the filename extension.
+    """Select JSON, FOLD, STL, STEP, or ACIS SAT export by the filename extension.
 
-    ``separate_layer_parts`` is available only for STEP output. SAT output
-    is always one zero-thickness sheet; see :func:`save_sat`.
+    ``separate_layer_parts`` is available only for STEP output. FOLD and
+    SAT output are zero-thickness sheets; see :func:`save_fold` and
+    :func:`save_sat`.
     """
     path = Path(filename)
     extension = path.suffix.lower()
@@ -312,6 +313,12 @@ def save_cad(
         )
     if extension == ".json":
         return save_json(model, path)
+    if extension == ".fold":
+        if finite("thickness", thickness, nonnegative=True) != 0.0:
+            raise ValueError("FOLD export writes a zero-thickness sheet; use thickness=0.")
+        from .fold_export import save_fold
+
+        return save_fold(model, path)
     if extension == ".stl":
         return save_stl(model, path, thickness=thickness)
     if extension in {".step", ".stp"}:
@@ -325,7 +332,7 @@ def save_cad(
         if finite("thickness", thickness, nonnegative=True) != 0.0:
             raise ValueError("SAT export writes a zero-thickness sheet; use thickness=0.")
         return save_sat(model, path)
-    raise ValueError("Output extension must be .json, .stl, .step, .stp, or .sat.")
+    raise ValueError("Output extension must be .json, .fold, .stl, .step, .stp, or .sat.")
 
 
 def _panel_geometry(
