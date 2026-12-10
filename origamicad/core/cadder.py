@@ -1519,6 +1519,45 @@ class Cadder(CadVisualizationMixin):
 
         return save_fold(self, filename, title=title, author=author, description=description)
 
+    def to_obj(
+        self,
+        *,
+        flat: bool = False,
+        triangulate: bool = False,
+        uv: bool = False,
+        name: str = "OrigamiCAD",
+    ) -> str:
+        """Return the model as Wavefront OBJ text.
+
+        See :func:`origamicad.io.model_to_obj`.
+        """
+        from ..io.obj_export import model_to_obj
+
+        return model_to_obj(self, flat=flat, triangulate=triangulate, uv=uv, name=name)
+
+    def save_obj(
+        self,
+        filename: str,
+        *,
+        flat: bool = False,
+        triangulate: bool = False,
+        uv: bool = False,
+        name: str = "OrigamiCAD",
+    ):
+        """Save the model as a Wavefront OBJ mesh, as it is now.
+
+        Every panel is one face, unless ``triangulate=True`` splits the
+        panels into triangles that leave their hole punches open.
+        ``flat=True`` writes the flat pattern instead, and ``uv=True`` adds
+        texture coordinates from it. The file loads in MERLIN2's ReadOBJ.
+        See :func:`origamicad.io.model_to_obj`.
+        """
+        from ..io.obj_export import save_obj
+
+        return save_obj(
+            self, filename, flat=flat, triangulate=triangulate, uv=uv, name=name,
+        )
+
     def save_stl(self, filename: str, thickness: float = 0.0) -> None:
         """Save panel geometry as an ASCII STL mesh."""
         from ..io.cad_export import save_stl
@@ -1566,7 +1605,7 @@ class Cadder(CadVisualizationMixin):
         *,
         separate_layer_parts: bool = False,
     ) -> None:
-        """Export JSON, FOLD, STL, STEP, or ACIS SAT based on the filename extension."""
+        """Export JSON, FOLD, OBJ, STL, STEP, or ACIS SAT based on the filename extension."""
         from ..io.cad_export import save_cad
 
         save_cad(

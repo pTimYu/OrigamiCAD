@@ -17,7 +17,8 @@ import numpy as np
 from .._json import json_ready, write_json
 from .._units import mm_per_unit
 from ..core.cadder import Cadder
-from ..core.two_d_drawer import TwoDDrawer, _check_outline
+from ..core.two_d_drawer import TwoDDrawer
+from ._panel_faces import counterclockwise, flat_layout, panel_corners, used_points
 from .cad_export import model_to_dict
 
 __all__ = ["model_to_fold", "pattern_to_fold", "save_fold"]
@@ -99,15 +100,21 @@ def model_to_fold(
     if not model.surfaces:
         raise ValueError("The model has no panels, and a FOLD file holds panels.")
     folded = not model._is_flat()
-    layout = _flat_layout(model, folded)
+    layout = flat_layout(model, folded)
+    if layout is None:
+        missing = [pid for pid in panel_corners(model) if pid not in model.flat_points]
+        raise ValueError(
+            "A FOLD file of a folded model starts with its flat crease pattern, "
+            "which needs the model's flat coordinates (flat_points); a model "
+            f"made from a pattern keeps them. Points without them: {missing[:5]}."
+        )
     model._check_joints(model._hinge_lines(("valley", "mountain", "rigid")))
 
     face_ids = list(model.surfaces)
     faces = [
-        _counterclockwise(sid, model._surface_vertices(sid), layout) for sid in face_ids
+        counterclockwise(sid, model._surface_vertices(sid), layout) for sid in face_ids
     ]
-    used = {pid for corners in faces for pid in corners}
-    vertex_ids = [pid for pid in model.point_ids if pid in used]
+    vertex_ids = used_points(model, faces)
     vertex = {pid: index for index, pid in enumerate(vertex_ids)}
 
     # Edges as (start, end) point IDs, with the first panel along each on
@@ -259,32 +266,6 @@ def _file_entries(title, author, description) -> dict:
         entries[f"file_{name}"] = value
     entries["file_classes"] = ["singleModel"]
     return entries
-
-
-def _flat_layout(model: Cadder, folded: bool) -> dict:
-    """Where the panel corners lie in the flat pattern, (x, y) by point ID."""
-    corners = dict.fromkeys(
-        pid for sid in model.surfaces for pid in model._surface_vertices(sid)
-    )
-    if not folded:
-        return {pid: tuple(float(v) for v in model.point_array(pid)[:2]) for pid in corners}
-    missing = [pid for pid in corners if pid not in model.flat_points]
-    if missing:
-        raise ValueError(
-            "A FOLD file of a folded model starts with its flat crease pattern, "
-            "which needs the model's flat coordinates (flat_points); a model "
-            f"made from a pattern keeps them. Points without them: {missing[:5]}."
-        )
-    return {pid: tuple(float(v) for v in model.flat_points[pid]) for pid in corners}
-
-
-def _counterclockwise(surface_id: str, corners: list, layout: dict) -> list:
-    """A panel's corners counterclockwise in the flat pattern, first corner first."""
-    points = np.array([layout[pid] for pid in corners], dtype=float)
-    _check_outline(surface_id, corners, points)
-    x, y = points[:, 0], points[:, 1]
-    twice_area = float(x @ np.roll(y, -1) - np.roll(x, -1) @ y)
-    return list(corners) if twice_area > 0.0 else corners[:1] + corners[:0:-1]
 
 
 def _check_second_panel(face_ids, edge, faces, face, start) -> None:

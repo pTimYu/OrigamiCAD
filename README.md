@@ -2,7 +2,7 @@
 
 OrigamiCAD is a small Python toolkit for drawing 2D origami crease patterns,
 solving folded 3D kinematic configurations, projecting them back to 2D, and
-exporting JSON, FOLD, DXF, STL, or STEP files. Its kinematics are those of rigid
+exporting JSON, FOLD, OBJ, DXF, STL, or STEP files. Its kinematics are those of rigid
 folding: panels do not stretch or bend, so behavior that needs deformation,
 such as snap-through, is outside its scope.
 
@@ -734,7 +734,7 @@ is a file's `attrs` entry. A stacked model's file keeps its `layers`.
 
 Saving makes the whole file before writing it, so data a file cannot hold,
 such as a coordinate that is not finite, raises and leaves an existing file
-as it was. The JSON, FOLD, STL, STEP, SAT, and DXF writers all work this way.
+as it was. The JSON, FOLD, OBJ, STL, STEP, SAT, and DXF writers all work this way.
 Saving JSON also refuses what the readers would refuse, such as a line to a
 point removed by a direct edit, so every saved file can be read back. DXF
 export raises `ValueError` for an unknown line kind, so a misspelled crease
@@ -804,6 +804,42 @@ A model without panels, a side of three or more panels, two panels on one
 side of their shared side in the flat pattern, the T-junctions and doubled
 hinges that `fold_creases` refuses, and a folded model without
 `flat_points` raise `ValueError`, as does anything `save_json` refuses.
+
+### OBJ files
+
+`pattern.save_obj(path)` and `model.save_obj(path)` write a Wavefront OBJ
+mesh, which most 3D software opens, such as Blender, Rhino, and MeshLab;
+`to_obj()` returns the same text, and `model.save_cad(path)` writes one for
+an `.obj` path. A model is written where it is now, folded or flat, and a
+pattern flat at z = 0. Every panel is one face, its corners counterclockwise
+in the flat pattern, so that all faces turn the same way; a folded model
+without `flat_points` keeps its panels' own corner order. The points the
+panels use are the vertices, numbered in point order, and the length unit
+is named in a comment, as OBJ has none.
+
+| Option | Effect |
+|---|---|
+| `flat=True` (models) | the flat pattern, from `flat_points`, at z = 0 |
+| `triangulate=True` | triangles instead of whole panels, which leave the hole punches open, each outlined by 32 corners |
+| `uv=True` | texture coordinates: the flat pattern scaled into the unit square, so that an image of the crease pattern lies on the folded shape |
+| `name="..."` | the object's name, `OrigamiCAD` by default |
+
+Whole panels leave hole punches out, as an OBJ face cannot have a hole. A
+stacked model's faces are grouped by layer, as `layer_<index>`. OBJ keeps
+no line kinds: a FOLD file keeps the mountains, valleys, and fold angles.
+
+The files load in the MERLIN2 origami simulator:
+
+```matlab
+[Node, Panel] = ReadOBJ('hexagon.obj');
+```
+
+`ReadOBJ` takes the `v` and `f` lines and skips the others, so the
+comments, the name, the groups, and the texture coordinates do not reach
+it. Every vertex belongs to a face, as a node of no panel would have no
+stiffness there. MERLIN2 makes a fold hinge of every side two faces share
+and builds its own hinges inside each face, so give it whole panels, the
+default: with `triangulate=True` every triangle side folds.
 
 ## Hexagon structure
 
@@ -1027,9 +1063,10 @@ origamicad/
       kinematics.py     # fold(): fold_creases with the hexagon's conditions
       cargo.py          # cargo dimensions of a folded package
       stacking.py       # hexagon layer stacks: checks and the hexagon fold
-  io/                   # JSON, FOLD, DXF, STL, and STEP export
+  io/                   # JSON, FOLD, OBJ, DXF, STL, and STEP export
     cad_export.py       # JSON, STL, and STEP export of 3D models
     fold_export.py      # FOLD export of patterns and models
+    obj_export.py       # OBJ export of patterns and models
     dxf_export.py       # DXF export of 2D patterns
     sheet_layout.py     # pattern nesting and sheet DXF export
 ```

@@ -1627,6 +1627,39 @@ class TwoDDrawer:
 
         return save_fold(self, filename, title=title, author=author, description=description)
 
+    def to_obj(
+        self,
+        *,
+        triangulate: bool = False,
+        uv: bool = False,
+        name: str = "OrigamiCAD",
+    ) -> str:
+        """Return the pattern as Wavefront OBJ text.
+
+        See :func:`origamicad.io.model_to_obj`.
+        """
+        from ..io.obj_export import pattern_to_obj
+
+        return pattern_to_obj(self, triangulate=triangulate, uv=uv, name=name)
+
+    def save_obj(
+        self,
+        filename: str,
+        *,
+        triangulate: bool = False,
+        uv: bool = False,
+        name: str = "OrigamiCAD",
+    ):
+        """Save the pattern as a Wavefront OBJ mesh, flat at z = 0.
+
+        Every panel is one face, unless ``triangulate=True`` splits the
+        panels into triangles that leave their hole punches open. ``uv=True``
+        adds texture coordinates. See :func:`origamicad.io.model_to_obj`.
+        """
+        from ..io.obj_export import save_obj
+
+        return save_obj(self, filename, triangulate=triangulate, uv=uv, name=name)
+
     # ------------------------------------------------------------
     # Drawing
     # ------------------------------------------------------------
