@@ -16,13 +16,28 @@ from .._json import read_json
 from .._units import length_unit
 from .._validation import finite, integer
 from ._direct import checked_x_scale, solve_direct, solve_holding_rigid
-from ._evaluation import AXIS_INDEX, RIGID_WEIGHT, CompiledConstraints, reference_length
+from ._evaluation import AXIS_INDEX, RIGID_WEIGHT, CompiledConstraints, _wrap, reference_length
+from ._records import (
+    MODEL_JSON_KEYS,
+    PATTERN_FORMAT,
+    check_entries,
+    check_outline,
+    loaded_attrs,
+    loaded_coordinates,
+    loaded_flat_points,
+    loaded_info,
+    loaded_layers,
+    loaded_line,
+    loaded_table,
+    loaded_vertices,
+)
 from .holes import (
     HOLE_SEGMENTS,
     Hole,
     PanelHole,
     center_from_frame,
     hole_outline,
+    hole_records,
     loaded_holes,
     panel_frame,
     polygon_normal,
@@ -30,23 +45,7 @@ from .holes import (
 )
 from .jacobian import JacobianBuilder
 from .topology import hinge_lines, panel_rigidity_plan, panels_by_edge, t_junctions
-from .two_d_drawer import (
-    PATTERN_FORMAT,
-    Line2D,
-    Point2D,
-    Surface2D,
-    TwoDDrawer,
-    _check_entries,
-    _check_outline,
-    _loaded_attrs,
-    _loaded_coordinates,
-    _loaded_flat_points,
-    _loaded_layers,
-    _loaded_info,
-    _loaded_line,
-    _loaded_table,
-    _loaded_vertices,
-)
+from .two_d_drawer import Line2D, Point2D, Surface2D, TwoDDrawer
 from .visualization import CadVisualizationMixin
 
 ConstraintKind = Literal[
@@ -172,12 +171,6 @@ class SolveReport:
     x: np.ndarray
     feasible: bool = False
 
-# Top-level entries of the 3D JSON format; the reader refuses any other.
-MODEL_JSON_KEYS = frozenset({
-    "metadata", "points", "lines", "surfaces", "flat_points", "layers", "attrs",
-})
-
-
 class Cadder(CadVisualizationMixin):
     """
     Constraint-based kinematic model for origami/cellular structures.
@@ -186,7 +179,6 @@ class Cadder(CadVisualizationMixin):
         1. storing 3D point coordinates
         2. storing constraints
         3. evaluating constraint residuals
-        4. estimating local mobility by Jacobian rank
     """
 
     def __init__(self, unit: str = "mm"):
@@ -271,29 +263,29 @@ class Cadder(CadVisualizationMixin):
         holes that do not fit in their panels raise ValueError. The model
         owns copies of everything it reads.
         """
-        info = _loaded_info(metadata)
+        info = loaded_info(metadata)
         if info.get("dimension") == 2 or info.get("format") == PATTERN_FORMAT:
             raise ValueError(
                 "This is a 2D pattern, not a 3D model. Load it with "
                 "TwoDDrawer.from_json() and convert it with Cadder.from_drawer()."
             )
-        _check_entries(metadata, MODEL_JSON_KEYS)
+        check_entries(metadata, MODEL_JSON_KEYS)
         model = cls(unit=info.get("unit", "mm"))
 
-        points = _loaded_table(metadata, "points")
+        points = loaded_table(metadata, "points")
         model._set_points(
             points,
-            [_loaded_coordinates(pid, coords, 3) for pid, coords in points.items()],
+            [loaded_coordinates(pid, coords, 3) for pid, coords in points.items()],
         )
-        model.flat_points = _loaded_flat_points(metadata, model._point_index)
+        model.flat_points = loaded_flat_points(metadata, model._point_index)
         model.lines = {}
-        for line_id, line in _loaded_table(metadata, "lines").items():
-            start, end, kind = _loaded_line(line_id, line, model._point_index)
+        for line_id, line in loaded_table(metadata, "lines").items():
+            start, end, kind = loaded_line(line_id, line, model._point_index)
             model.lines[line_id] = {"start": start, "end": end, "kind": kind}
         model.surfaces = {}
-        for surface_id, surface in _loaded_table(metadata, "surfaces").items():
-            vertices = _loaded_vertices(surface_id, surface, model._point_index)
-            _check_outline(surface_id, vertices, [model.point_array(pid) for pid in vertices])
+        for surface_id, surface in loaded_table(metadata, "surfaces").items():
+            vertices = loaded_vertices(surface_id, surface, model._point_index)
+            check_outline(surface_id, vertices, [model.point_array(pid) for pid in vertices])
             model.surfaces[surface_id] = {"vertices": vertices}
         holes = loaded_holes(
             metadata,
@@ -303,8 +295,8 @@ class Cadder(CadVisualizationMixin):
         )
         for surface_id, panel_holes in holes.items():
             model.surfaces[surface_id]["holes"] = panel_holes
-        model.layers = _loaded_layers(metadata, model.surfaces)
-        model.attrs = _loaded_attrs(metadata)
+        model.layers = loaded_layers(metadata, model.surfaces)
+        model.attrs = loaded_attrs(metadata)
 
         return model
 
@@ -389,7 +381,7 @@ class Cadder(CadVisualizationMixin):
                 drawer.points[point_id] = Point2D(point_id, float(x), float(y))
                 point_ids.append(point_id)
             for start, end in zip(point_ids, point_ids[1:] + point_ids[:1]):
-                line_id = drawer._new_line_id()
+                line_id = drawer._new_id("l", drawer.lines)
                 drawer.lines[line_id] = Line2D(line_id, start, end, "side")
 
     # ------------------------------------------------------------
@@ -529,9 +521,7 @@ class Cadder(CadVisualizationMixin):
 
     def _surface_holes(self, surface_id: str) -> List[PanelHole]:
         """A panel's holes, in the panel's own frame."""
-        surface = self.surfaces[surface_id]
-        holes = surface.get("holes") if isinstance(surface, dict) else getattr(surface, "holes", None)
-        return list(holes or [])
+        return list(self.surfaces[surface_id].get("holes") or [])
 
     def _corners(self, surface_id: str) -> np.ndarray:
         """A panel's corner coordinates in order, as an (N, 3) array."""
@@ -546,16 +536,7 @@ class Cadder(CadVisualizationMixin):
     def _hole_records(self, surface_id: str) -> List[dict]:
         """A panel's holes as file data: center where it is now, and diameter."""
         holes = self._surface_holes(surface_id)
-        if not holes:
-            return []
-        frame = panel_frame(surface_id, self._corners(surface_id))
-        return [
-            {
-                "center": [float(value) for value in center_from_frame(frame, hole.position)],
-                "diameter": float(hole.diameter),
-            }
-            for hole in holes
-        ]
+        return hole_records(surface_id, self._corners, holes, 3) if holes else []
 
     def _hole_outlines(self, surface_id: str, segments: int = HOLE_SEGMENTS) -> List[np.ndarray]:
         """Each hole of a panel as ``segments`` corners on its circle, (segments, 3)."""
@@ -957,7 +938,7 @@ class Cadder(CadVisualizationMixin):
             self._check_joints(hinges)
         if unknown:
             raise ValueError(self._not_hinges(unknown, ("valley", "mountain"), "creases"))
-        flat_now = not missing or self._is_flat()
+        flat_now = not missing or self.is_flat()
         if not flat_now:
             unplaced = [
                 pid for lid in missing for pid in creases[lid][:2] + tuple(
@@ -986,9 +967,9 @@ class Cadder(CadVisualizationMixin):
                     crease_kind=kind, initial_angle=np.pi,
                 )
                 if not flat_now:
-                    self.constraints[cid].data["target_increment"] = self._wrap_to_pi(
+                    self.constraints[cid].data["target_increment"] = float(_wrap(
                         self.signed_dihedral_angle(start, end, left, right) - np.pi
-                    )
+                    ))
             else:
                 data = self.constraints[cid].data
                 old_kind = data.get("crease_kind")
@@ -1151,7 +1132,7 @@ class Cadder(CadVisualizationMixin):
                     f"The lines {kinds} lie along one edge, {start}-{end}: a hinge "
                     "between two panels takes one line. Keep one of them."
                 )
-        if self._is_flat():
+        if self.is_flat():
             layout = dict(zip(self._point_ids, self.coordinates[:, :2].tolist()))
         elif all(
             pid in self.flat_points for sid in self.surfaces for pid in self._surface_vertices(sid)
@@ -1195,7 +1176,7 @@ class Cadder(CadVisualizationMixin):
         farthest = np.max(distances)
         return vertices[np.flatnonzero(distances >= farthest * (1.0 - 1e-9))[0]]
 
-    def _is_flat(self, tol: float = 1e-9) -> bool:
+    def is_flat(self, tol: float = 1e-9) -> bool:
         """Whether every point has the same height, as in a flat pattern.
 
         The heights may differ by ``tol`` times the pattern's width, so the
@@ -1238,7 +1219,7 @@ class Cadder(CadVisualizationMixin):
         return plan.residual(X)
 
     # ------------------------------------------------------------
-    # Jacobian and mobility
+    # Jacobian
     # ------------------------------------------------------------
 
     def jacobian(
@@ -1248,43 +1229,9 @@ class Cadder(CadVisualizationMixin):
 
         Rows match residual_vector(), columns match coordinate_vector.
         Supplied coordinates are evaluated without modifying this model.
+        For the rank and local mobility use :func:`analyze_kinematics`.
         """
         return JacobianBuilder(self).build(X, sparse=sparse)
-
-    def constraint_jacobian(
-        self,
-        constraint: str | Constraint,
-        X: Optional[np.ndarray] = None,
-        *,
-        sparse: bool = True,
-    ) -> csr_matrix | np.ndarray:
-        """Build one constraint's analytic Jacobian with all 3N model columns."""
-        return JacobianBuilder(self).for_constraint(constraint, X, sparse=sparse)
-
-    def constraint_rank(
-        self,
-        tol: float = 1e-8,
-    ) -> int:
-        """
-        Return numerical rank of the constraint Jacobian.
-
-        ``tol``, a finite non-negative number, is the singular-value cutoff.
-        """
-        tol = finite("tol", tol, nonnegative=True)
-        J = self.jacobian(sparse=False)
-        return int(np.linalg.matrix_rank(J, tol=tol))
-
-    def mobility(
-        self,
-        tol: float = 1e-8,
-    ) -> int:
-        """
-        Estimate local mobility:
-
-            mobility = number of variables - rank(J)
-        """
-        rank = self.constraint_rank(tol=tol)
-        return self.num_variables - rank
 
     # ------------------------------------------------------------
     # Solver
@@ -1440,33 +1387,6 @@ class Cadder(CadVisualizationMixin):
             x=x.copy(),
             feasible=max_abs_residual <= feasibility_tol,
         )
-
-    def print_solve_report(self, report: SolveReport) -> None:
-        """
-        Print a readable solver report.
-        """
-        print("Solve report")
-        print("------------")
-        print(f"Success:            {report.success}")
-        print(f"Message:            {report.message}")
-        print(f"Function evals:     {report.nfev}")
-        print(f"Cost:               {report.cost}")
-        print(f"Residual norm:      {report.residual_norm}")
-        print(f"Max abs residual:   {report.max_abs_residual}")
-        print(f"Feasible:           {report.feasible}")
-        if report.rank == -1 and report.mobility == -1:
-            print("Jacobian rank:      not computed")
-            print("Mobility:           not computed")
-            return
-        print(f"Jacobian rank:      {report.rank}")
-        print(f"Mobility:           {report.mobility}")
-
-        if report.mobility == 0:
-            print("Status:             locally unique")
-        elif report.mobility > 0:
-            print("Status:             underconstrained / mechanism remains")
-        else:
-            print("Status:             overconstrained or inconsistent")
 
     # ------------------------------------------------------------
     # File export
@@ -1637,13 +1557,6 @@ class Cadder(CadVisualizationMixin):
         raise ValueError("unit must be 'rad' or 'deg'.")
 
     @staticmethod
-    def _wrap_to_pi(angle: float) -> float:
-        """
-        Wrap angle to (-pi, pi].
-        """
-        return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
-
-    @staticmethod
     def _unit_vector(
         v: np.ndarray,
         name: str,
@@ -1712,37 +1625,20 @@ class Cadder(CadVisualizationMixin):
         constraint drives.
         """
         start, end = self._orient_flat_crease(edge_start, edge_end, left_point, flat_now)
-        return self._wrap_to_pi(self.signed_dihedral_angle(start, end, left_point, right_point) - np.pi)
+        return float(_wrap(self.signed_dihedral_angle(start, end, left_point, right_point) - np.pi))
 
     def _surface_vertices(self, surface_id: str) -> List[str]:
-        """
-        Return vertex IDs of a surface.
-
-        This supports both dictionary-style surfaces and dataclass-style surfaces.
-        """
+        """Return the vertex IDs of a surface."""
         if surface_id not in self.surfaces:
             raise ValueError(f"Surface '{surface_id}' does not exist.")
-
-        surface = self.surfaces[surface_id]
-
-        if isinstance(surface, dict):
-            return list(surface["vertices"])
-
-        return list(surface.vertices)
+        return list(self.surfaces[surface_id]["vertices"])
 
     def _line_info(self, line_id: str) -> Tuple[str, str, str]:
-        """
-        Return start, end, kind of a line.
-        """
+        """Return the start, end, and kind of a line."""
         if line_id not in self.lines:
             raise ValueError(f"Line '{line_id}' does not exist.")
-
         line = self.lines[line_id]
-
-        if isinstance(line, dict):
-            return line["start"], line["end"], line["kind"]
-
-        return line.start, line.end, line.kind
+        return line["start"], line["end"], line["kind"]
 
     def _non_collinear_triplet_from_surface(
         self,

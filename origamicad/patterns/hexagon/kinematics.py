@@ -11,12 +11,12 @@ only, as any pattern family can.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from numbers import Integral
+import math
 from typing import TYPE_CHECKING, Literal, Optional
 
 import numpy as np
 
-from ..._validation import finite
+from ..._validation import dihedral_angle
 from ...core.folding import HybridInfo, fold_creases
 from .structure import HexagonStructure, hexagon_structure
 
@@ -48,28 +48,6 @@ def _corner_ids(model: Cadder, surface_id: str) -> list[str]:
     return list(model.surfaces[surface_id]["vertices"])
 
 
-def _wrap(angle: float) -> float:
-    """``angle`` wrapped to [-pi, pi)."""
-    return float((angle + np.pi) % (2.0 * np.pi) - np.pi)
-
-
-def _lies_flat(model: Cadder) -> bool:
-    """Whether all points have one height, to 1e-9 of the pattern's width."""
-    xyz = model.coordinates
-    if not len(xyz):
-        return True
-    return float(np.ptp(xyz[:, 2])) <= 1e-9 * float(np.ptp(xyz[:, :2], axis=0).max())
-
-
-def _fold_angle(final_dihedral, unit: str) -> float:
-    """``final_dihedral`` in radians, strictly between 0 and pi."""
-    angle = finite("final_dihedral", final_dihedral)
-    theta = float(np.deg2rad(angle)) if unit == "deg" else angle
-    if not 0.0 < theta < np.pi:
-        raise ValueError("final_dihedral must be between 0 and 180 degrees.")
-    return theta
-
-
 def _fixed_triangle(structure: HexagonStructure, requested: Optional[str]) -> str:
     """The triangle that holds the frame: the requested one, or the first valley triangle."""
     triangle_kinds = structure.triangle_kinds
@@ -94,7 +72,7 @@ def _check_labels(model: Cadder, created) -> None:
     folded to the other side than its mountain/valley label means a mirror
     image, which cannot be folded on.
     """
-    if not created or _lies_flat(model):
+    if not created or model.is_flat():
         return
     reversed_creases = 0
     for cid in created:
@@ -102,7 +80,7 @@ def _check_labels(model: Cadder, created) -> None:
         angle = model.signed_dihedral_angle(
             data["edge_start"], data["edge_end"], data["point_left"], data["point_right"],
         )
-        if data["sign"] * _wrap(angle - data["initial_angle"]) < -1e-6:
+        if data["sign"] * math.remainder(angle - data["initial_angle"], math.tau) < -1e-6:
             reversed_creases += 1
     if reversed_creases:
         raise ValueError(
@@ -213,58 +191,6 @@ def _automatic_mountain_height(
     )
 
 
-def _print_structure_summary(structure: HexagonStructure) -> None:
-    kinds = list(structure.triangle_kinds.values())
-    print("Hexagon structure")
-    print("-----------------")
-    print(f"Valley triangles:    {kinds.count('valley')}")
-    print(f"Mountain triangles:  {kinds.count('mountain')}")
-    print(f"Creases:             {len(structure.creases)}")
-
-
-def _print_dihedral_status(
-    model: Cadder,
-    max_items: int = 20,
-    unit: Literal["rad", "deg"] = "deg",
-) -> None:
-    rows = []
-    for cid, constraint in model.constraints.items():
-        if constraint.kind != "dihedral_signed_increment":
-            continue
-        data = constraint.data
-        current_angle = model.signed_dihedral_angle(
-            data["edge_start"], data["edge_end"],
-            data["point_left"], data["point_right"],
-        )
-        actual_increment = _wrap(current_angle - data["initial_angle"])
-        target_increment = data["target_increment"]
-        residual = _wrap(actual_increment - target_increment)
-        values = (
-            abs(current_angle),
-            np.pi - abs(target_increment),
-            actual_increment,
-            residual,
-        )
-        if unit == "deg":
-            values = tuple(np.rad2deg(v) for v in values)
-        rows.append((abs(residual), cid, data.get("crease_kind"), *values))
-
-    rows.sort(reverse=True, key=lambda row: row[0])
-    print("Dihedral status")
-    print("----------------")
-    print(
-        f"{'constraint':45s} {'kind':10s} "
-        f"{'dihedral':>12s} {'target':>12s} "
-        f"{'signed fold':>12s} {'error':>12s}"
-    )
-    for _, cid, kind, dihedral, target, fold_angle, residual in rows[:max_items]:
-        print(
-            f"{cid:45s} {str(kind):10s} "
-            f"{dihedral:12.4f} {target:12.4f} "
-            f"{fold_angle:12.4f} {residual:12.4f}"
-        )
-
-
 def fold(
     model: Cadder,
     final_dihedral: float = 110.0,
@@ -276,14 +202,7 @@ def fold(
     X0: Optional[np.ndarray] = None,
     max_nfev: Optional[int] = 5000,
     tol: float = 1e-10,
-    residual_warning_tol: float = 1e-5,
     verbose: bool = False,
-    print_metadata_summary: bool = False,
-    print_constraint_info: bool = False,
-    print_solve_report: bool = False,
-    print_dihedral_status: bool = False,
-    print_residual_warning: bool = False,
-    dihedral_status_max_items: int = 20,
     x_scale: float | np.ndarray | Literal["jac"] = "jac",
     steps: int = 3,
     linear_solver: Literal["direct", "lsmr"] = "direct",
@@ -305,8 +224,8 @@ def fold(
     a hard constraint that any compromise keeps (see :meth:`Cadder.solve`);
     the fixed triangle, by default the first valley triangle, holds the
     frame. The hexagon adds its own conditions: valley triangles sit at
-    ``valley_z`` and mountain triangles stay level.
-    ``print_metadata_summary`` prints the structure.
+    ``valley_z`` and mountain triangles stay level. ``verbose=True`` prints
+    one line on how the solve ended.
 
     The fold uses the hybrid tangent/nonlinear steps of ``fold_creases``.
     ``steps`` is a nonnegative integer, defaulting to 3. Positive values
@@ -363,27 +282,18 @@ def fold(
     prediction. Scaling does not change the residual equations or their
     weights.
     """
-    if isinstance(steps, bool) or not isinstance(steps, Integral) or steps < 0:
-        raise ValueError("steps must be a nonnegative integer.")
-    if max_nfev is not None and (
-        isinstance(max_nfev, bool) or not isinstance(max_nfev, Integral) or max_nfev < 1
-    ):
-        raise ValueError("max_nfev must be a positive integer or None.")
+    # fold_creases checks the other options before it does any work.
     if unit not in ("deg", "rad"):
         raise ValueError("unit must be 'rad' or 'deg'.")
-    theta = _fold_angle(final_dihedral, unit)
+    theta = dihedral_angle("final_dihedral", final_dihedral, unit)
     structure = hexagon_structure(model)
     fixed = _fixed_triangle(structure, fixed_triangle_surface_id)
-    if print_metadata_summary:
-        _print_structure_summary(structure)
     creases = list(structure.creases)
     constraint_info = ConstraintInfo(
         fixed_triangle=fixed,
         num_dihedral_constraints=len(creases),
         dihedral_constraint_ids=tuple(f"crease_{line_id}" for line_id in creases),
     )
-    if print_constraint_info:
-        print(constraint_info)
     existing = set(model.constraints)
 
     def hexagon_conditions(folding: Cadder) -> None:
@@ -412,14 +322,8 @@ def fold(
         print(
             f"[fold] target_dihedral={final_dihedral:.3f} {unit}, "
             f"max_residual={report.max_abs_residual:.3e}, "
-            f"success={report.success}"
+            f"success={report.success}, feasible={report.feasible}"
         )
-    if print_solve_report:
-        folded.print_solve_report(report)
-    if print_dihedral_status:
-        _print_dihedral_status(folded, max_items=dihedral_status_max_items, unit=unit)
-    if (verbose or print_residual_warning) and report.max_abs_residual > residual_warning_tol:
-        print("WARNING: constraints are not sufficiently satisfied.")
 
     return FoldResult(
         model=folded, report=report, constraint_info=constraint_info, hybrid=result.hybrid,

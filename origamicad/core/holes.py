@@ -192,6 +192,22 @@ def hole_misfit(corners, circles) -> str | None:
     return None
 
 
+def hole_records(surface_id: str, corners_of, holes, dimension: int) -> list[dict]:
+    """A panel's holes as file data: center where it is now, and diameter.
+
+    ``corners_of(surface_id)`` gives the panel's corners; the centers have
+    ``dimension`` coordinates, 2 for a pattern and 3 for a model.
+    """
+    frame = panel_frame(surface_id, corners_of(surface_id))
+    return [
+        {
+            "center": [float(v) for v in center_from_frame(frame, hole.position)[:dimension]],
+            "diameter": float(hole.diameter),
+        }
+        for hole in holes
+    ]
+
+
 def frame_polygon(frame, corners) -> np.ndarray:
     """A panel's corners in its own frame, as rows of 2 coordinates."""
     origin, first, second, _ = frame

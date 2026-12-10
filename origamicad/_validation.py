@@ -39,3 +39,15 @@ def finite(
     ):
         raise ValueError(f"{name} must be a finite {kind}number; got {value!r}.")
     return number
+
+
+def dihedral_angle(name: str, value, unit: str) -> float:
+    """Return a dihedral angle given in ``unit``, "deg" or "rad", in radians.
+
+    It must be a finite number strictly between 0 and 180 degrees.
+    """
+    angle = finite(name, value)
+    theta = math.radians(angle) if unit == "deg" else angle
+    if not 0.0 < theta < math.pi:
+        raise ValueError(f"{name} must be between 0 and 180 degrees.")
+    return theta

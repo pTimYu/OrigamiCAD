@@ -75,47 +75,34 @@ def dxf_string_from_metadata(
     points = metadata.get("points", {})
     lines = metadata.get("lines", {})
 
-    connecting_dot_data = None
+    # Whether each line kind is exported, in the order the errors name them.
+    included = {
+        "valley": include_creases, "mountain": include_creases, "side": include_side,
+        "rigid": include_rigid, "construction": include_construction,
+    }
+    solid_cuts, replaced = [], set()
     if connecting_dots and include_side:
-        connecting_dot_data = _create_connecting_dots(
+        solid_cuts, replaced = _create_connecting_dots(
             metadata,
             dot_length=_CONNECTING_DOT_LENGTH_MM
             * units.conversion_factor(units.MM, document_unit),
             coverage=_CONNECTING_DOT_COVERAGE,
         )
     document = _new_document(
-        source_unit,
-        crease_style_spec,
-        include_creases=include_creases,
-        include_construction=include_construction,
-        include_rigid=include_rigid,
-        include_side=include_side,
+        source_unit, crease_style_spec, {kind for kind, use in included.items() if use},
     )
     modelspace = document.modelspace()
 
     for line_id, line in lines.items():
         kind = line.get("kind", "side")
-        if kind not in {"valley", "mountain", "construction", "rigid", "side"}:
+        if kind not in included:
             # A cut line drawn for a misspelled crease would cut the part.
             raise ValueError(
-                f"Line '{line_id}' has the unknown kind {kind!r}. Allowed: "
-                "valley, mountain, side, rigid, construction."
+                f"Line '{line_id}' has the unknown kind {kind!r}. "
+                f"Allowed: {', '.join(included)}."
             )
-
-        if kind in {"valley", "mountain"} and not include_creases:
-            continue
-        if kind == "construction" and not include_construction:
-            continue
-        if kind == "rigid" and not include_rigid:
-            continue
-        if kind == "side" and not include_side:
-            continue
-
-        if (
-            kind == "side"
-            and connecting_dot_data is not None
-            and line_id in connecting_dot_data[1]
-        ):
+        # Connecting dots replace the side lines of the outer boundary.
+        if not included[kind] or line_id in replaced:
             continue
 
         start = line["start"]
@@ -124,23 +111,10 @@ def dxf_string_from_metadata(
             raise ValueError(
                 f"Line '{line_id}' references missing point(s): {start}, {end}."
             )
-        _add_line_entities(
-            modelspace,
-            points[start],
-            points[end],
-            kind,
-            crease_style_spec,
-        )
+        _add_line_entities(modelspace, points[start], points[end], kind, crease_style_spec)
 
-    if connecting_dot_data is not None:
-        for solid_start, solid_end in connecting_dot_data[0]:
-            _add_line_entity(
-                modelspace,
-                solid_start,
-                solid_end,
-                "side",
-                crease_style_spec,
-            )
+    for solid_start, solid_end in solid_cuts:
+        _add_line_entity(modelspace, solid_start, solid_end, "side", crease_style_spec)
 
     if include_side:
         for center, radius in hole_circles(metadata):
@@ -162,39 +136,20 @@ def hole_circles(metadata: dict) -> list[tuple[tuple[float, float], float]]:
     return circles
 
 
-def _new_document(
-    unit,
-    crease_style: _CreaseStyleSpec,
-    *,
-    include_creases: bool,
-    include_construction: bool,
-    include_rigid: bool,
-    include_side: bool,
-):
-    """Create an AutoCAD 2000 document with the pattern linetypes and layers."""
+def _new_document(unit, crease_style: _CreaseStyleSpec, kinds):
+    """Create an AutoCAD 2000 document with the linetypes and the layers of ``kinds``."""
     document_unit = dxf_unit_code(unit)
     document = ezdxf.new("R2000", setup=False, units=document_unit)
-    dash_length = _DASH_LENGTH_MM * units.conversion_factor(
-        units.MM,
-        document_unit,
-    )
+    dash_length = _DASH_LENGTH_MM * units.conversion_factor(units.MM, document_unit)
     document.linetypes.add(
         "DASHED",
-        pattern=[
-            2.0 * dash_length,
-            dash_length,
-            -dash_length,
-        ],
+        pattern=[2.0 * dash_length, dash_length, -dash_length],
         description="Dashed __ __ __",
     )
-    for layer, color, linetype in _layer_defs(
-        crease_style,
-        include_creases=include_creases,
-        include_construction=include_construction,
-        include_rigid=include_rigid,
-        include_side=include_side,
-    ):
-        document.layers.add(layer, color=color, linetype=linetype)
+    for kind in ("side", "rigid", "valley", "mountain", "construction"):
+        if kind in kinds:
+            layer, color, linetype = _line_properties(kind, crease_style)
+            document.layers.add(layer, color=color, linetype=linetype)
     return document
 
 
@@ -234,8 +189,6 @@ def _add_line_entities(
 ) -> None:
     """Add one line, split into separate dashes for a real dashed crease."""
     if kind in {"valley", "mountain"} and crease_style.name == "real dashed":
-        assert crease_style.dash_length is not None
-        assert crease_style.gap_length is not None
         for dash_start, dash_end in _real_dash_segments(
             start,
             end,
@@ -256,15 +209,10 @@ def _add_polyline_entity(
     closed: bool,
 ) -> None:
     """Add one LWPOLYLINE through the given points on the layer of ``kind``."""
-    layer, color, linetype = _line_properties(kind, crease_style)
     modelspace.add_lwpolyline(
         [_finite_xy(point) for point in points],
         close=closed,
-        dxfattribs={
-            "layer": layer,
-            "color": color,
-            "linetype": linetype,
-        },
+        dxfattribs=_attributes(kind, crease_style),
     )
 
 
@@ -276,16 +224,7 @@ def _add_circle_entity(
     crease_style: _CreaseStyleSpec,
 ) -> None:
     """Add one CIRCLE on the layer of ``kind``."""
-    layer, color, linetype = _line_properties(kind, crease_style)
-    modelspace.add_circle(
-        _finite_xy(center),
-        radius,
-        dxfattribs={
-            "layer": layer,
-            "color": color,
-            "linetype": linetype,
-        },
-    )
+    modelspace.add_circle(_finite_xy(center), radius, dxfattribs=_attributes(kind, crease_style))
 
 
 def _add_line_entity(
@@ -295,17 +234,8 @@ def _add_line_entity(
     kind: str,
     crease_style: _CreaseStyleSpec,
 ) -> None:
-    x0, y0 = _finite_xy(start)
-    x1, y1 = _finite_xy(end)
-    layer, color, linetype = _line_properties(kind, crease_style)
     modelspace.add_line(
-        (x0, y0),
-        (x1, y1),
-        dxfattribs={
-            "layer": layer,
-            "color": color,
-            "linetype": linetype,
-        },
+        _finite_xy(start), _finite_xy(end), dxfattribs=_attributes(kind, crease_style),
     )
 
 
@@ -329,11 +259,6 @@ def _create_connecting_dots(
     lines are preserved. Hole punches are circles of their panels, not side
     lines, so they stay continuous as well.
     """
-    if not math.isfinite(dot_length) or dot_length <= 0.0:
-        raise ValueError("dot_length must be a positive finite number.")
-    if not math.isfinite(coverage) or coverage <= 0.0:
-        raise ValueError("coverage must be a positive finite number.")
-
     points = metadata.get("points", {})
     lines = metadata.get("lines", {})
     paths = _closed_side_paths(points, lines)
@@ -368,20 +293,12 @@ def _create_connecting_dots(
     if solid_start < outer_length:
         solid_intervals.append((solid_start, outer_length))
 
-    segments: list[tuple[tuple[float, float], tuple[float, float]]] = []
-    replaced_line_ids: set[str] = set()
-    replaced_line_ids.update(outer_line_ids)
-    for solid_start, solid_end in solid_intervals:
-        segments.extend(
-            _path_subsegments(
-                outer_path,
-                points,
-                solid_start,
-                solid_end,
-            )
-        )
-
-    return segments, replaced_line_ids
+    segments = [
+        segment
+        for solid_start, solid_end in solid_intervals
+        for segment in _path_subsegments(outer_path, points, solid_start, solid_end)
+    ]
+    return segments, outer_line_ids
 
 
 def _connecting_dot_centers(
@@ -398,13 +315,7 @@ def _connecting_dot_centers(
 
     dot_count = max(1, int(round(path_length * coverage / dot_length)))
     dot_count = min(dot_count, _MAX_REAL_DASH_SEGMENTS)
-    return path_length, _dash_centers(
-        path,
-        points,
-        path_length,
-        dot_count,
-        dot_length,
-    )
+    return path_length, _dash_centers(path, points, path_length, dot_count, dot_length)
 
 
 def _loop_gap_segments(
@@ -421,12 +332,7 @@ def _loop_gap_segments(
     """
     points = dict(enumerate(loop))
     path = [(index, (index + 1) % len(loop)) for index in range(len(loop))]
-    _, centers = _connecting_dot_centers(
-        path,
-        points,
-        dot_length=dot_length,
-        coverage=coverage,
-    )
+    _, centers = _connecting_dot_centers(path, points, dot_length=dot_length, coverage=coverage)
     half = 0.5 * dot_length
     return [
         segment
@@ -555,13 +461,7 @@ def _signed_area(polygon: list[tuple[float, float]]) -> float:
 
 
 def _path_length(path: list[tuple[str, str]], points: dict) -> float:
-    return sum(
-        math.hypot(
-            _finite_xy(points[end])[0] - _finite_xy(points[start])[0],
-            _finite_xy(points[end])[1] - _finite_xy(points[start])[1],
-        )
-        for start, end in path
-    )
+    return sum(math.dist(_finite_xy(points[start]), _finite_xy(points[end])) for start, end in path)
 
 
 def _dash_centers(
@@ -659,25 +559,10 @@ def _line_properties(
     return "CUT_SIDE", 7, "CONTINUOUS"
 
 
-def _layer_defs(
-    crease_style: _CreaseStyleSpec,
-    *,
-    include_creases: bool,
-    include_construction: bool,
-    include_rigid: bool,
-    include_side: bool,
-) -> list[tuple[str, int, str]]:
-    return [
-        _line_properties(kind, crease_style)
-        for kind, include in (
-            ("side", include_side),
-            ("rigid", include_rigid),
-            ("valley", include_creases),
-            ("mountain", include_creases),
-            ("construction", include_construction),
-        )
-        if include
-    ]
+def _attributes(kind: str, crease_style: _CreaseStyleSpec) -> dict:
+    """The DXF attributes of an entity on the layer of ``kind``."""
+    layer, color, linetype = _line_properties(kind, crease_style)
+    return {"layer": layer, "color": color, "linetype": linetype}
 
 
 def _parse_crease_style(crease_style: CreaseStyle) -> _CreaseStyleSpec:
@@ -713,12 +598,8 @@ def _real_dash_segments(
     remainder is divided equally between the two endpoint gaps, so a dash
     never touches a side endpoint.
     """
-    x0, y0 = _xy(start)
-    x1, y1 = _xy(end)
-    for value in (x0, y0, x1, y1):
-        if not math.isfinite(value):
-            raise ValueError(f"DXF coordinate must be finite, got {value!r}.")
-
+    x0, y0 = _finite_xy(start)
+    x1, y1 = _finite_xy(end)
     dx = x1 - x0
     dy = y1 - y0
     line_length = math.hypot(dx, dy)
@@ -728,12 +609,7 @@ def _real_dash_segments(
     period = dash_length + gap_length
     tolerance = (
         max(line_length, dash_length, gap_length) * 1e-12
-        + max(
-            math.ulp(line_length),
-            math.ulp(dash_length),
-            math.ulp(gap_length),
-        )
-        * 8.0
+        + 8.0 * max(math.ulp(line_length), math.ulp(dash_length), math.ulp(gap_length))
     )
 
     # A full dash must fit while leaving a non-zero gap at both endpoints.
@@ -741,18 +617,13 @@ def _real_dash_segments(
         return []
 
     estimated_count = (line_length + gap_length) / period
-    if not math.isfinite(estimated_count):
+    # Also refuses an infinite count: more than the maximum of whole dashes.
+    if not estimated_count < _MAX_REAL_DASH_SEGMENTS + 1:
         raise ValueError(
             "The requested real dashed style would create more than "
             f"{_MAX_REAL_DASH_SEGMENTS:,} LINE entities for one crease."
         )
-
     dash_count = int(math.floor(estimated_count))
-    if dash_count > _MAX_REAL_DASH_SEGMENTS:
-        raise ValueError(
-            "The requested real dashed style would create more than "
-            f"{_MAX_REAL_DASH_SEGMENTS:,} LINE entities for one crease."
-        )
     occupied_length = (
         dash_count * dash_length + max(0, dash_count - 1) * gap_length
     )
@@ -784,14 +655,10 @@ def _real_dash_segments(
     return segments
 
 
-def _xy(coords) -> tuple[float, float]:
+def _finite_xy(coords) -> tuple[float, float]:
     if len(coords) < 2:
         raise ValueError(f"Point coordinate must contain at least x and y: {coords}")
-    return float(coords[0]), float(coords[1])
-
-
-def _finite_xy(coords) -> tuple[float, float]:
-    x, y = _xy(coords)
+    x, y = float(coords[0]), float(coords[1])
     for value in (x, y):
         if not math.isfinite(value):
             raise ValueError(f"DXF coordinate must be finite, got {value!r}.")

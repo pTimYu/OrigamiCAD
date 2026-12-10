@@ -10,7 +10,7 @@ from __future__ import annotations
 
 import numpy as np
 
-from ..core.two_d_drawer import _check_outline
+from ..core._records import check_outline
 
 
 def panel_corners(model) -> list[str]:
@@ -37,7 +37,7 @@ def flat_layout(model, folded: bool) -> dict | None:
 def counterclockwise(surface_id: str, corners: list, layout: dict) -> list:
     """A panel's corners counterclockwise in the flat pattern, first corner first."""
     points = np.array([layout[pid] for pid in corners], dtype=float)
-    _check_outline(surface_id, corners, points)
+    check_outline(surface_id, corners, points)
     x, y = points[:, 0], points[:, 1]
     twice_area = float(x @ np.roll(y, -1) - np.roll(x, -1) @ y)
     return list(corners) if twice_area > 0.0 else corners[:1] + corners[:0:-1]

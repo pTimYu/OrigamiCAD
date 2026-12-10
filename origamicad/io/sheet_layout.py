@@ -199,14 +199,7 @@ class SheetLayout:
         # Bridges are cut out after merging so a shared cut cannot fill them.
         cuts = remove_gaps(cuts, gaps)
 
-        document = _new_document(
-            "mm",
-            crease_spec,
-            include_creases=include_creases,
-            include_construction=False,
-            include_rigid=include_rigid,
-            include_side=True,
-        )
+        document = _new_document("mm", crease_spec, included_kinds)
         modelspace = document.modelspace()
         if join_cuts:
             for points, closed in chain_segments(cuts):
@@ -221,18 +214,10 @@ class SheetLayout:
         if include_sheet_outline:
             document.layers.add(_SHEET_LAYER, color=_SHEET_COLOR, linetype="CONTINUOUS")
             modelspace.add_lwpolyline(
-                [
-                    (0.0, 0.0),
-                    (self.width_mm, 0.0),
-                    (self.width_mm, self.height_mm),
-                    (0.0, self.height_mm),
-                ],
+                [(0.0, 0.0), (self.width_mm, 0.0), (self.width_mm, self.height_mm),
+                 (0.0, self.height_mm)],
                 close=True,
-                dxfattribs={
-                    "layer": _SHEET_LAYER,
-                    "color": _SHEET_COLOR,
-                    "linetype": "CONTINUOUS",
-                },
+                dxfattribs={"layer": _SHEET_LAYER, "color": _SHEET_COLOR, "linetype": "CONTINUOUS"},
             )
 
         path = Path(filename)

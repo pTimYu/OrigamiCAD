@@ -142,8 +142,4 @@ class CadVisualizationMixin:
         ax.set_xlim(centers[0] - radius, centers[0] + radius)
         ax.set_ylim(centers[1] - radius, centers[1] + radius)
         ax.set_zlim(centers[2] - radius, centers[2] + radius)
-
-        try:
-            ax.set_box_aspect((1, 1, 1))
-        except AttributeError:
-            pass
+        ax.set_box_aspect((1, 1, 1))

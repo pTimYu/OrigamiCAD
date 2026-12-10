@@ -99,7 +99,7 @@ def model_to_fold(
     model_to_dict(model)  # refuses what the JSON writer refuses
     if not model.surfaces:
         raise ValueError("The model has no panels, and a FOLD file holds panels.")
-    folded = not model._is_flat()
+    folded = not model.is_flat()
     layout = flat_layout(model, folded)
     if layout is None:
         missing = [pid for pid in panel_corners(model) if pid not in model.flat_points]

@@ -76,7 +76,8 @@ def solve_direct(
     converges at the Gauss-Newton rate without an inner iterative solve.
     ``tol`` is used for the same ``ftol`` and ``xtol`` tests as SciPy's
     trust-region solver, and for its ``gtol`` test unless ``gtol`` is
-    given; ``x_scale`` has the same meaning.
+    given; ``x_scale`` has the same meaning, already checked by
+    :func:`checked_x_scale`.
 
     Return None when a factorization or step is not finite; the caller then
     falls back to the iterative solver from the same starting point.
@@ -86,13 +87,8 @@ def solve_direct(
         max_nfev = 100 * x.size
     gtol = tol if gtol is None else gtol
     jac_scaling = isinstance(x_scale, str)
-    if jac_scaling:
-        if x_scale != "jac":
-            raise ValueError("`x_scale` must be 'jac' or array_like with positive numbers.")
-    else:
+    if not jac_scaling:
         scale = np.broadcast_to(np.asarray(x_scale, dtype=float), x.shape)
-        if not np.all(np.isfinite(scale)) or np.any(scale <= 0):
-            raise ValueError("`x_scale` must be 'jac' or array_like with positive numbers.")
 
     f = residual(x)
     nfev = 1

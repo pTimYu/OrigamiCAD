@@ -15,9 +15,9 @@ from typing import TYPE_CHECKING, Literal, Optional
 
 import numpy as np
 
-from .._validation import finite, integer
+from .._validation import dihedral_angle, finite, integer
 from ._direct import checked_x_scale
-from ._evaluation import CompiledConstraints, holds_panels_rigid
+from ._evaluation import CompiledConstraints, _wrap, holds_panels_rigid
 from ._tangent import predict_dihedral_tangent
 from .cadder import Constraint
 from .topology import connected_panels
@@ -85,14 +85,6 @@ def _coordinates(values, name: str, size: int) -> np.ndarray:
     return vector
 
 
-def _dihedral_rad(value, unit: str, name: str) -> float:
-    angle = finite(name, value)  # refuses booleans and text, as well as NaN
-    theta = float(np.deg2rad(angle)) if unit == "deg" else angle
-    if not 0.0 < theta < np.pi:
-        raise ValueError(f"{name} must be between 0 and 180 degrees.")
-    return theta
-
-
 def _current_dihedrals(model: Cadder, constraint_ids, coordinates) -> np.ndarray:
     """Unsigned dihedral angle of each crease at ``coordinates``; pi when flat.
 
@@ -102,7 +94,7 @@ def _current_dihedrals(model: Cadder, constraint_ids, coordinates) -> np.ndarray
     residual = CompiledConstraints(model, constraints).residual(coordinates)
     targets = np.array([c.data["target_increment"] for c in constraints])
     signs = np.array([c.data["sign"] for c in constraints], dtype=float)
-    increments = (residual + targets + np.pi) % (2.0 * np.pi) - np.pi
+    increments = _wrap(residual + targets)
     return np.pi - signs * increments
 
 
@@ -112,7 +104,7 @@ def _keep_flat_points(model: Cadder) -> None:
     Only points without flat coordinates get them, so that a model folded
     from flat can later be measured from the flat state.
     """
-    if model._is_flat():
+    if model.is_flat():
         missing = {
             pid: (float(x), float(y))
             for pid, (x, y, _) in zip(model.point_ids, model.coordinates)
@@ -129,7 +121,7 @@ def _creases_against_labels(model: Cadder) -> tuple[str, ...]:
     all at once; any other is measured from its flat layout, and left out
     when that is unknown.
     """
-    flat_now = model._is_flat()
+    flat_now = model.is_flat()
     hinges = model._hinge_lines(("valley", "mountain"))
     measured = [
         lid for lid in hinges
@@ -360,7 +352,7 @@ def fold_creases(
             "angles, such as {'l3': 120.0}."
         )
     targets_by_line = {
-        lid: _dihedral_rad(value, unit, f"dihedral[{lid!r}]")
+        lid: dihedral_angle(f"dihedral[{lid!r}]", value, unit)
         for lid, value in dihedral.items()
     }
     if not targets_by_line:
@@ -382,7 +374,7 @@ def fold_creases(
         raise ValueError("add_constraints must be a function of the model being folded.")
 
     model = _working_copy(model)
-    flat_start = model._is_flat()
+    flat_start = model.is_flat()
     _keep_flat_points(model)
     model.add_panel_rigidity_constraints_from_surfaces()
     model.add_panel_flatness_constraints()
@@ -440,23 +432,20 @@ def fold_creases(
                 )
             else:
                 start_dihedrals = np.minimum(start_dihedrals, np.pi)
-                try:
-                    for cid, target in zip(driven, signs * (np.pi - start_dihedrals)):
-                        model.constraints[cid].data["target_increment"] = float(target)
-                    x, completed, iterations, failure = _tangent_path(
-                        model, np.linspace(start_dihedrals, final, int(steps) + 1),
-                        start, driven, nudged, linear_tol=1e-10, maxiter=5000,
-                        x_scale=x_scale, linear_solver=linear_solver,
-                    )
-                    hybrid["completed_steps"] = completed
-                    hybrid["linear_iterations"] = iterations
-                    if failure is None:
-                        predicted = x
-                    else:
-                        hybrid["fallback_reason"] = failure
-                finally:
-                    for cid, target in zip(driven, final_targets):
-                        model.constraints[cid].data["target_increment"] = float(target)
+                for cid, target in zip(driven, signs * (np.pi - start_dihedrals)):
+                    model.constraints[cid].data["target_increment"] = float(target)
+                x, completed, iterations, failure = _tangent_path(
+                    model, np.linspace(start_dihedrals, final, int(steps) + 1),
+                    start, driven, nudged, linear_tol=1e-10, maxiter=5000,
+                    x_scale=x_scale, linear_solver=linear_solver,
+                )
+                hybrid["completed_steps"] = completed
+                hybrid["linear_iterations"] = iterations
+                if failure is None:
+                    predicted = x
+                else:
+                    hybrid["fallback_reason"] = failure
+        # The tangent steps moved the targets along; the solve aims at the end.
         for cid, target in zip(driven, final_targets):
             model.constraints[cid].data["target_increment"] = float(target)
 

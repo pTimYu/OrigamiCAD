@@ -87,7 +87,7 @@ def model_to_obj(
     model_to_dict(model)  # refuses what the JSON writer refuses
     if not model.surfaces:
         raise ValueError("The model has no panels, and an OBJ file holds panels.")
-    layout = flat_layout(model, not model._is_flat())
+    layout = flat_layout(model, not model.is_flat())
     if layout is None and (flat or uv):
         missing = [pid for pid in panel_corners(model) if pid not in model.flat_points]
         raise ValueError(

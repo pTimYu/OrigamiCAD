@@ -11,16 +11,15 @@ from scipy.sparse import csr_matrix
 from ._evaluation import CompiledConstraints
 
 if TYPE_CHECKING:
-    from .cadder import Cadder, Constraint
+    from .cadder import Cadder
 
 
 class JacobianBuilder:
-    """Build analytic Jacobians for one constraint or the entire model.
+    """Build the analytic Jacobian of a model's constraints.
 
     Rows follow ``model.residual_vector()`` (constraint insertion order, then
     residual component order). Columns follow ``model.coordinate_vector``:
-    x, y, z for each point in ``model.point_ids`` order. A single-constraint
-    matrix retains all model columns, including zeros for unrelated points.
+    x, y, z for each point in ``model.point_ids`` order.
 
     By default results are SciPy CSR matrices; ``sparse=False`` returns a dense
     NumPy array. ``X`` optionally supplies coordinates without mutating the model.
@@ -65,21 +64,3 @@ class JacobianBuilder:
         """Return the full (number of scalar residuals, 3N) Jacobian."""
         plan = self._compiled or CompiledConstraints(self.model)
         return plan.jacobian(X, sparse=sparse)
-
-    def for_constraint(
-        self,
-        constraint: str | Constraint,
-        X: np.ndarray | None = None,
-        *,
-        sparse: bool = True,
-    ) -> csr_matrix | np.ndarray:
-        """Return one residual block's Jacobian, by constraint ID or object.
-
-        ``add_fixed_point_constraint`` creates three ``fixed_coordinate``
-        constraints; each returned ID can be passed here individually.
-        """
-        if isinstance(constraint, str):
-            if constraint not in self.model.constraints:
-                raise ValueError(f"Constraint '{constraint}' does not exist.")
-            constraint = self.model.constraints[constraint]
-        return CompiledConstraints(self.model, [constraint]).jacobian(X, sparse=sparse)

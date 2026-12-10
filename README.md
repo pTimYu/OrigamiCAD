@@ -98,7 +98,7 @@ them from the project root, for example:
 python -m examples.hexagon_example_2d
 python -m examples.hexagon_example_3d
 python -m examples.custom_hexagon_pattern
-python -m examples.simple_hexagon_projection_dxf
+python -m examples.hexagon_projection_dxf
 ```
 
 The scripts write their files to `examples/output/`.
@@ -615,8 +615,7 @@ stay valid. The `model.points` mapping itself is read-only: add points with
 Simple descriptions are properties: `model.num_points`, `model.num_variables`,
 and `model.point_ids`, and for a pattern `num_points`, `num_lines`,
 `num_surfaces`, `num_creases`, and `line_counts`. Calculations that take
-arguments or time, such as `model.jacobian()` and `model.mobility(tol)`,
-remain methods.
+arguments or time, such as `model.jacobian()`, remain methods.
 
 ## Cargo dimensions
 
@@ -857,27 +856,23 @@ which must all be equilateral with one side length.
 
 ## Jacobians
 
-Analytic constraint Jacobians are available for the full model or one
-constraint. Use a model that has constraints, for example `fold(...).model`:
+The analytic constraint Jacobian is available for the full model. Use a
+model that has constraints, for example `fold(...).model`:
 
 ```python
 from origamicad import JacobianBuilder
 
 builder = JacobianBuilder(model)
 J = builder.build()                         # SciPy CSR matrix
-constraint_id = next(iter(model.constraints))
-J_constraint = builder.for_constraint(constraint_id)
 J_dense = builder.build(sparse=False)        # NumPy array
 
-# Equivalent model methods; X optionally evaluates another configuration
+# The equivalent model method; X optionally evaluates another configuration
 # without changing the model.
 J = model.jacobian(X=model.coordinate_vector)
-J_constraint = model.constraint_jacobian(constraint_id, sparse=False)
 ```
 
 Rows follow `residual_vector()` order. Columns follow `model.coordinate_vector`,
-`[x0, y0, z0, x1, y1, z1, ...]`, including all model points for an individual
-constraint. The constraint kinds are bar lengths, fixed coordinates, signed
+`[x0, y0, z0, x1, y1, z1, ...]`. The constraint kinds are bar lengths, fixed coordinates, signed
 dihedral increments, horizontal surfaces, and surface heights, with the
 dimensionless residuals described in [Residuals](#residuals). Fixed-point
 helpers create three fixed-coordinate rows.

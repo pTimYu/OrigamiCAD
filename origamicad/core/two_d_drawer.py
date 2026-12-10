@@ -1,6 +1,5 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
 from contextlib import contextmanager
 import copy
 from dataclasses import dataclass, field
@@ -12,17 +11,30 @@ from typing import TYPE_CHECKING, Dict, List, Literal, Optional, Tuple
 from .._json import json_ready, read_json, write_json
 from .._units import length_unit
 from .._validation import finite
+from ._records import (
+    MODEL_FORMAT,
+    PATTERN_FORMAT,
+    PATTERN_JSON_KEYS,
+    check_entries,
+    check_loadable,
+    check_outline,
+    loaded_attrs,
+    loaded_coordinates,
+    loaded_info,
+    loaded_line,
+    loaded_table,
+    loaded_vertices,
+)
 from .holes import (
     Hole,
     PanelHole,
-    center_from_frame,
     frame_polygon,
     hole_misfit,
+    hole_records,
     inside_polygon,
     loaded_holes,
     panel_frame,
     position_in_frame,
-    read_holes,
 )
 from .topology import canonical_panel_cycle
 from .triangulation import outline_problem
@@ -35,13 +47,6 @@ if TYPE_CHECKING:
 # origamicad does not load the plotting stack.
 
 LineKind = Literal["valley", "mountain", "side", "rigid", "construction"]
-
-# Top-level entries of the 2D JSON format; the reader refuses any other.
-PATTERN_JSON_KEYS = frozenset({"metadata", "points", "lines", "surfaces", "attrs"})
-
-# The "format" entries of the 2D and 3D JSON files' metadata.
-PATTERN_FORMAT = "OrigamiCAD 2D"
-MODEL_FORMAT = "OrigamiCAD 3D"
 
 # Matplotlib style of every line kind, and the legend labels in legend order.
 LINE_STYLES = {
@@ -79,146 +84,6 @@ def add_line_legend(ax, kinds) -> None:
     ]
     if handles:
         ax.legend(handles=handles, loc="best")
-
-
-# Checks of the records read from 2D and 3D JSON data. They raise ValueError
-# naming the record, so a damaged file fails when it is loaded rather than
-# later, in a drawing, fold, or export.
-
-def _loaded_info(metadata) -> Mapping:
-    """The ``metadata`` entry of loaded JSON data."""
-    if not isinstance(metadata, Mapping):
-        raise ValueError("The data must be a JSON object (a dict).")
-    info = metadata.get("metadata", {})
-    if not isinstance(info, Mapping):
-        raise ValueError("The 'metadata' entry must be a JSON object.")
-    return info
-
-
-def _loaded_table(metadata: Mapping, key: str) -> Mapping:
-    table = metadata.get(key, {})
-    if not isinstance(table, Mapping):
-        raise ValueError(f"The '{key}' entry must be a JSON object.")
-    return table
-
-
-def _loaded_coordinates(point_id, coords, size: int) -> list[float]:
-    """A point's ``size`` finite coordinates."""
-    if isinstance(coords, (str, bytes)) or not hasattr(coords, "__len__") or len(coords) != size:
-        raise ValueError(f"Point '{point_id}' must be a list of {size} coordinates.")
-    return [finite(f"Point '{point_id}' coordinate", value) for value in coords]
-
-
-def _loaded_line(line_id, line, points) -> Tuple[str, str, str]:
-    """A loaded line's start, end, and kind; a line without a kind is a side."""
-    if not isinstance(line, Mapping) or "start" not in line or "end" not in line:
-        raise ValueError(f"Line '{line_id}' needs a start and an end point.")
-    start, end, kind = line["start"], line["end"], line.get("kind", "side")
-    if not isinstance(kind, str) or kind not in LINE_STYLES:
-        raise ValueError(
-            f"Line '{line_id}' has the unknown kind {kind!r}. "
-            f"Allowed: {', '.join(LINE_STYLES)}."
-        )
-    for point_id in (start, end):
-        if not isinstance(point_id, str) or point_id not in points:
-            raise ValueError(f"Line '{line_id}' uses the missing point {point_id!r}.")
-    if start == end:
-        raise ValueError(f"Line '{line_id}' starts and ends at point '{start}'.")
-    return start, end, kind
-
-
-def _loaded_vertices(surface_id, surface, points) -> List[str]:
-    """A loaded surface's vertex IDs: at least 3 distinct existing points."""
-    vertices = surface.get("vertices") if isinstance(surface, Mapping) else None
-    if not isinstance(vertices, list) or not all(isinstance(pid, str) for pid in vertices):
-        raise ValueError(f"Surface '{surface_id}' needs a list of vertex point IDs.")
-    if len(vertices) < 3 or len(set(vertices)) != len(vertices):
-        raise ValueError(f"Surface '{surface_id}' needs at least 3 distinct vertices.")
-    for point_id in vertices:
-        if point_id not in points:
-            raise ValueError(f"Surface '{surface_id}' uses the missing point '{point_id}'.")
-    return list(vertices)
-
-
-def _check_outline(surface_id, vertices, corners) -> None:
-    """Raise ValueError unless a loaded panel's corners outline a panel.
-
-    ``corners`` are the coordinates of ``vertices``, 2 or 3 per point; see
-    :func:`outline_problem` for what a panel needs.
-    """
-    problem = outline_problem(corners, vertices)
-    if problem is not None:
-        raise ValueError(f"Panel '{surface_id}' {problem}.")
-
-
-def _check_entries(metadata: Mapping, known_keys) -> None:
-    """Raise ValueError for top-level entries that are not ``known_keys``.
-
-    Such entries come from another version of the format, which this one
-    does not read; reading on would drop or misread what they hold.
-    """
-    unknown = sorted(str(key) for key in metadata if key not in known_keys)
-    if unknown:
-        raise ValueError(
-            f"The data has entries this version does not read: {', '.join(unknown)}. "
-            "It may come from another version of OrigamiCAD; draw or save it again."
-        )
-
-
-def _loaded_attrs(metadata: Mapping) -> dict:
-    """The ``attrs`` entry of loaded data, as new data."""
-    stored = metadata.get("attrs", {})
-    if not isinstance(stored, Mapping):
-        raise ValueError("The 'attrs' entry must be a JSON object.")
-    return copy.deepcopy(dict(stored))
-
-
-def _loaded_flat_points(metadata: Mapping, points) -> dict:
-    """The flat (x, y) coordinates of a 3D file's points, by point ID."""
-    flat = {}
-    for point_id, coords in _loaded_table(metadata, "flat_points").items():
-        if point_id not in points:
-            raise ValueError(f"Flat coordinates are given for the missing point {point_id!r}.")
-        if isinstance(coords, (str, bytes)) or not hasattr(coords, "__len__") or len(coords) != 2:
-            raise ValueError(
-                f"The flat coordinates of point '{point_id}' must be a list of 2 numbers."
-            )
-        flat[point_id] = tuple(
-            finite(f"Flat coordinate of point '{point_id}'", value) for value in coords
-        )
-    return flat
-
-
-def _loaded_layers(metadata: Mapping, surfaces) -> list[list[str]]:
-    """The layers of a 3D file: lists of the panel IDs of each layer."""
-    layers = metadata.get("layers", [])
-    if not isinstance(layers, list) or not all(
-        isinstance(layer, list) and all(isinstance(sid, str) for sid in layer) for layer in layers
-    ):
-        raise ValueError("The 'layers' entry must be a list of lists of panel IDs.")
-    for index, layer in enumerate(layers):
-        missing = [sid for sid in layer if sid not in surfaces]
-        if missing:
-            raise ValueError(f"Layer {index} lists missing panels: {missing[:5]}.")
-    return [list(layer) for layer in layers]
-
-
-def _check_loadable(data: Mapping) -> None:
-    """Raise ValueError for data that the readers would refuse.
-
-    The savers run this, so a file that is written can be read back.
-    """
-    points, surfaces = data["points"], data["surfaces"]
-    dimension = data["metadata"]["dimension"]
-    for line_id, line in data["lines"].items():
-        _loaded_line(line_id, line, points)
-    for surface_id, surface in surfaces.items():
-        vertices = _loaded_vertices(surface_id, surface, points)
-        corners = [points[pid] for pid in vertices]
-        _check_outline(surface_id, vertices, corners)
-        read_holes(surface_id, surface, corners, dimension)
-    _loaded_flat_points(data, points)
-    _loaded_layers(data, surfaces)
 
 
 _AUTO_ID = re.compile(r"(\d+)")
@@ -285,24 +150,15 @@ class _LineGrid:
 
     def add(self, entry) -> None:
         _, x0, y0, x1, y1, _, _, _ = entry
-        size = self.size
-        if not size:
-            size = self.size = 2.0 * max(x1 - x0, y1 - y0) or None
-            if size is None:
-                self.wide.append(entry)
-                return
-        try:
-            i0, i1 = math.floor(x0 / size), math.floor(x1 / size)
-            j0, j1 = math.floor(y0 / size), math.floor(y1 / size)
-        except (OverflowError, ValueError):  # infinite or undefined coordinates
-            self.wide.append(entry)
-            return
-        if (i1 - i0 + 1) * (j1 - j0 + 1) > self.MAX_CELLS:
+        if not self.size:
+            self.size = 2.0 * max(x1 - x0, y1 - y0) or None
+        span = self._span(x0, y0, x1, y1) if self.size else None
+        if span is None:
             self.wide.append(entry)
             return
         cells = self.cells
-        for i in range(i0, i1 + 1):
-            for j in range(j0, j1 + 1):
+        for i in span[0]:
+            for j in span[1]:
                 cell = cells.get((i, j))
                 if cell is None:
                     cells[i, j] = [entry]
@@ -392,9 +248,8 @@ class TwoDDrawer:
         # conversions, copies, and JSON files; the core does not interpret it.
         self.attrs: dict = {}
 
-        self._point_count = 0
-        self._line_count = 0
-        self._surface_count = 0
+        # The next number of the automatic IDs p<n>, l<n>, and s<n>.
+        self._counts = {"p": 0, "l": 0, "s": 0}
         self._geometry_indexes = None
         self._point_index = None
         self._line_grid = None
@@ -465,7 +320,7 @@ class TwoDDrawer:
         record = (
             len(self.points), len(self.lines), len(self.surfaces),
             {sid: len(surface.holes) for sid, surface in self.surfaces.items()},
-            (self._point_count, self._line_count, self._surface_count),
+            dict(self._counts),
             {key: (value, len(value) if isinstance(value, (list, dict)) else None)
              for key, value in self.attrs.items()},
         )
@@ -504,7 +359,7 @@ class TwoDDrawer:
         for sid, count in holes.items():
             if sid in self.surfaces:
                 del self.surfaces[sid].holes[count:]
-        self._point_count, self._line_count, self._surface_count = counters
+        self._counts = counters
         for key in [key for key in self.attrs if key not in attrs]:
             del self.attrs[key]
         for key, (value, size) in attrs.items():
@@ -601,22 +456,22 @@ class TwoDDrawer:
         everything it reads, and its new IDs continue after the largest ones
         in the data.
         """
-        info = _loaded_info(metadata)
+        info = loaded_info(metadata)
         if info.get("dimension") == 3 or info.get("format") == MODEL_FORMAT:
             raise ValueError(
                 "This is a 3D model, not a 2D pattern. Load it with "
                 "Cadder.from_json() or Cadder.from_3d_metadata()."
             )
-        _check_entries(metadata, PATTERN_JSON_KEYS)
+        check_entries(metadata, PATTERN_JSON_KEYS)
         drawer = cls(
             unit=info.get("unit", "mm"),
             point_tol=info.get("point_tol", 1e-9),
             rel_tol=info.get("rel_tol", 1e-12),
         )
 
-        for point_id, coords in _loaded_table(metadata, "points").items():
+        for point_id, coords in loaded_table(metadata, "points").items():
             three = isinstance(coords, list) and len(coords) == 3
-            x, y, *z = _loaded_coordinates(point_id, coords, 3 if three else 2)
+            x, y, *z = loaded_coordinates(point_id, coords, 3 if three else 2)
             if z and z[0] != 0.0:
                 raise ValueError(
                     f"Point '{point_id}' has the height z = {z[0]:g}, but a 2D "
@@ -624,13 +479,13 @@ class TwoDDrawer:
                 )
             drawer.points[point_id] = Point2D(point_id, x, y)
 
-        for line_id, line in _loaded_table(metadata, "lines").items():
-            start, end, kind = _loaded_line(line_id, line, drawer.points)
+        for line_id, line in loaded_table(metadata, "lines").items():
+            start, end, kind = loaded_line(line_id, line, drawer.points)
             drawer.lines[line_id] = Line2D(line_id, start, end, kind)
 
-        for surface_id, surface in _loaded_table(metadata, "surfaces").items():
-            vertices = _loaded_vertices(surface_id, surface, drawer.points)
-            _check_outline(
+        for surface_id, surface in loaded_table(metadata, "surfaces").items():
+            vertices = loaded_vertices(surface_id, surface, drawer.points)
+            check_outline(
                 surface_id, vertices,
                 [(drawer.points[pid].x, drawer.points[pid].y) for pid in vertices],
             )
@@ -645,7 +500,7 @@ class TwoDDrawer:
         for surface_id, panel_holes in holes.items():
             drawer.surfaces[surface_id].holes = panel_holes
 
-        drawer.attrs = _loaded_attrs(metadata)
+        drawer.attrs = loaded_attrs(metadata)
         drawer._sync_id_counters()
 
         return drawer
@@ -661,36 +516,25 @@ class TwoDDrawer:
 
     def _sync_id_counters(self) -> None:
         """Continue the automatic IDs after the largest ones in use."""
-        self._point_count = _next_auto_number("p", self.points)
-        self._line_count = _next_auto_number("l", self.lines)
-        self._surface_count = _next_auto_number("s", self.surfaces)
+        self._counts = {
+            prefix: _next_auto_number(prefix, table)
+            for prefix, table in (("p", self.points), ("l", self.lines), ("s", self.surfaces))
+        }
 
     # ------------------------------------------------------------
     # ID helpers
     # ------------------------------------------------------------
 
-    # Automatic IDs skip IDs that are already taken, such as custom ones.
+    def _new_id(self, prefix: str, table) -> str:
+        """The next automatic ID ``<prefix><number>`` that ``table`` does not have.
 
-    def _new_point_id(self) -> str:
+        Automatic IDs skip IDs that are already taken, such as custom ones.
+        """
         while True:
-            pid = f"p{self._point_count}"
-            self._point_count += 1
-            if pid not in self.points:
-                return pid
-
-    def _new_line_id(self) -> str:
-        while True:
-            lid = f"l{self._line_count}"
-            self._line_count += 1
-            if lid not in self.lines:
-                return lid
-
-    def _new_surface_id(self) -> str:
-        while True:
-            sid = f"s{self._surface_count}"
-            self._surface_count += 1
-            if sid not in self.surfaces:
-                return sid
+            key = f"{prefix}{self._counts[prefix]}"
+            self._counts[prefix] += 1
+            if key not in table:
+                return key
 
     # ------------------------------------------------------------
     # Validation helpers
@@ -764,7 +608,7 @@ class TwoDDrawer:
         """
         automatic = tol is None
         if automatic:
-            tol = self._point_tol + self._rel_tol * max(abs(x), abs(y))
+            tol = self._merge_tolerance(x, y)
 
         index = self._point_index
         if index is not None and math.isfinite(tol) and tol >= 0.0:
@@ -886,7 +730,7 @@ class TwoDDrawer:
             )
 
         if point_id is None:
-            point_id = self._new_point_id()
+            point_id = self._new_id("p", self.points)
 
         if point_id in self.points:
             raise ValueError(f"Point id '{point_id}' already exists.")
@@ -970,7 +814,7 @@ class TwoDDrawer:
                 return same[0]
 
         if line_id is None:
-            line_id = self._new_line_id()
+            line_id = self._new_id("l", self.lines)
 
         if line_id in self.lines:
             raise ValueError(f"Line id '{line_id}' already exists.")
@@ -1166,7 +1010,7 @@ class TwoDDrawer:
         # A boundary line that is refused takes the new panel away with it.
         with self._all_or_nothing():
             if surface_id is None:
-                surface_id = self._new_surface_id()
+                surface_id = self._new_id("s", self.surfaces)
 
             if surface_id in self.surfaces:
                 raise ValueError(f"Surface id '{surface_id}' already exists.")
@@ -1413,16 +1257,7 @@ class TwoDDrawer:
     def _hole_records(self, surface_id: str) -> List[dict]:
         """A panel's holes as file data: center where it is now, and diameter."""
         holes = self.surfaces[surface_id].holes
-        if not holes:
-            return []
-        frame = panel_frame(surface_id, self._corners(surface_id))
-        return [
-            {
-                "center": [float(value) for value in center_from_frame(frame, hole.position)[:2]],
-                "diameter": float(hole.diameter),
-            }
-            for hole in holes
-        ]
+        return hole_records(surface_id, self._corners, holes, 2) if holes else []
 
     def holes(self) -> List[Hole]:
         """Every hole punch where it is now: its panel, center, and diameter."""
@@ -1546,7 +1381,7 @@ class TwoDDrawer:
                     f"Point '{pid}' has the coordinates ({x}, {y}); JSON data "
                     "needs finite numbers."
                 )
-        _check_loadable(data)
+        check_loadable(data)
         return data
 
     def save_json(self, filename: str) -> None:

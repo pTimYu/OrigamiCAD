@@ -45,7 +45,7 @@ def model_to_dict(model) -> dict:
     :meth:`Cadder.from_3d_metadata` would refuse raise ValueError, so the
     data can always be read back.
     """
-    from ..core.two_d_drawer import MODEL_FORMAT, _check_loadable
+    from ..core._records import MODEL_FORMAT, check_loadable
 
     coordinates = model.coordinates
     finite_rows = np.isfinite(coordinates).all(axis=1)
@@ -96,7 +96,7 @@ def model_to_dict(model) -> dict:
     if model.attrs:
         data["attrs"] = json_ready(model.attrs, "attrs")
 
-    _check_loadable(data)
+    check_loadable(data)
     return data
 
 
@@ -157,8 +157,7 @@ def save_step(
     Set ``separate_layer_parts=True`` for a stacked model: the STEP file
     then contains one product definition per layer of ``model.layers``,
     with individual panel faces, so that Abaqus/CAE imports the layers as
-    separate parts. A stacked model saved before it kept its layers names
-    its panels and points ``layer_<index>::<id>`` instead.
+    separate parts.
     Hole punches become inner face boundaries of zero-thickness surfaces,
     polygons with 32 corners on each hole's circle.
     """
@@ -367,70 +366,25 @@ def _layer_part_groups(
 ) -> list[tuple[str, list[PanelGeometry]]]:
     """Group stacked panel polygons into one part per layer.
 
-    The layers are ``model.layers``. Panel faces are named without their
-    ``layer_<index>::`` prefix.
+    The layers are ``model.layers``. Panel faces are named without the
+    ``layer_<index>::`` prefix that :func:`origamicad.stack_layers` gives them.
     """
-    layers = getattr(model, "layers", None)
-    if layers:
-        panels = {geometry[0]: geometry for geometry in _panel_geometry(model)}
-        listed = [surface_id for layer in layers for surface_id in layer]
-        if len(listed) != len(set(listed)) or set(listed) != set(panels):
-            raise ValueError(
-                "separate_layer_parts requires every panel in exactly one of model.layers."
-            )
-        groups = []
-        for index, layer in enumerate(layers):
-            prefix = f"layer_{index}::"
-            groups.append((f"Layer_{index + 1}", [
-                (surface_id.removeprefix(prefix), *panels[surface_id][1:])
-                for surface_id in layer
-            ]))
-        return groups
-    return _layer_part_groups_by_name(model)
-
-
-def _layer_part_groups_by_name(
-    model,
-) -> list[tuple[str, list[PanelGeometry]]]:
-    """Group stacked panel polygons by their ``layer_<index>::`` names."""
-    groups: dict[int, list[PanelGeometry]] = {}
-    layer_pattern = re.compile(r"^layer_(\d+)::(.+)$")
-
-    for surface_id, point_ids, polygon, hole_loops in _panel_geometry(model):
-        match = layer_pattern.fullmatch(surface_id)
-        if match is None:
-            raise ValueError(
-                "separate_layer_parts requires every surface ID to match "
-                "'layer_<index>::<surface_id>'; "
-                f"got {surface_id!r}."
-            )
-        layer_index = int(match.group(1))
-
-        for point_id in point_ids:
-            point_match = layer_pattern.fullmatch(point_id)
-            if point_match is None or int(point_match.group(1)) != layer_index:
-                raise ValueError(
-                    f"Surface {surface_id!r} references point {point_id!r} "
-                    "outside its layer."
-                )
-
-        groups.setdefault(layer_index, []).append(
-            (match.group(2), point_ids, polygon, hole_loops)
-        )
-
-    if not groups:
+    if not model.layers:
         raise ValueError(
-            "separate_layer_parts requires at least one stacked surface."
+            "separate_layer_parts requires a stacked model, one with model.layers."
         )
-    layer_indices = sorted(groups)
-    if layer_indices != list(range(len(layer_indices))):
+    panels = {geometry[0]: geometry for geometry in _panel_geometry(model)}
+    listed = [surface_id for layer in model.layers for surface_id in layer]
+    if len(listed) != len(set(listed)) or set(listed) != set(panels):
         raise ValueError(
-            "Layer indices must be contiguous and start at zero; "
-            f"got {layer_indices}."
+            "separate_layer_parts requires every panel in exactly one of model.layers."
         )
     return [
-        (f"Layer_{layer_index + 1}", groups[layer_index])
-        for layer_index in layer_indices
+        (f"Layer_{index + 1}", [
+            (surface_id.removeprefix(f"layer_{index}::"), *panels[surface_id][1:])
+            for surface_id in layer
+        ])
+        for index, layer in enumerate(model.layers)
     ]
 
 
@@ -985,19 +939,9 @@ class _StepFile:
         self.entities.append(entity)
         return f"#{len(self.entities)}"
 
-    def cartesian_point(
-        self,
-        coordinates,
-        cache: dict | None = None,
-    ) -> str:
-        key = tuple(float(value) for value in coordinates)
-        if cache is not None and key in cache:
-            return cache[key]
-        values = ",".join(_step_number(value) for value in key)
-        reference = self.add(f"CARTESIAN_POINT('',({values}))")
-        if cache is not None:
-            cache[key] = reference
-        return reference
+    def cartesian_point(self, coordinates) -> str:
+        values = ",".join(_step_number(value) for value in coordinates)
+        return self.add(f"CARTESIAN_POINT('',({values}))")
 
     def direction(self, vector) -> str:
         vector = np.asarray(vector, dtype=float)
