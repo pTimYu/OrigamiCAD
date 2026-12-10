@@ -61,6 +61,10 @@ def dxf_string_from_metadata(
     as solid cut lines. The total blank length is calculated to cover
     approximately 1% of the outer figure's perimeter. Inner cavity and
     hole-punch boundaries remain continuous.
+
+    Hole punches, listed with their panels, are cut as CIRCLE entities on
+    the side layer. A line without a kind is a side line, as in the 2D JSON
+    format; an unknown kind raises ValueError.
     """
     crease_style_spec = _parse_crease_style(crease_style)
     if not isinstance(connecting_dots, bool):
@@ -92,7 +96,11 @@ def dxf_string_from_metadata(
     for line_id, line in lines.items():
         kind = line.get("kind", "side")
         if kind not in {"valley", "mountain", "construction", "rigid", "side"}:
-            kind = "side"
+            # A cut line drawn for a misspelled crease would cut the part.
+            raise ValueError(
+                f"Line '{line_id}' has the unknown kind {kind!r}. Allowed: "
+                "valley, mountain, side, rigid, construction."
+            )
 
         if kind in {"valley", "mountain"} and not include_creases:
             continue
@@ -134,7 +142,24 @@ def dxf_string_from_metadata(
                 crease_style_spec,
             )
 
+    if include_side:
+        for center, radius in hole_circles(metadata):
+            _add_circle_entity(modelspace, center, radius, "side", crease_style_spec)
+
     return _document_string(document)
+
+
+def hole_circles(metadata: dict) -> list[tuple[tuple[float, float], float]]:
+    """The (center, radius) of every hole punch in 2D metadata."""
+    circles = []
+    for surface in metadata.get("surfaces", {}).values():
+        if not isinstance(surface, dict):
+            continue
+        for hole in surface.get("holes", []):
+            center = _finite_xy(hole["center"])
+            radius = 0.5 * finite("hole diameter", hole["diameter"], positive=True)
+            circles.append((center, radius))
+    return circles
 
 
 def _new_document(
@@ -243,6 +268,26 @@ def _add_polyline_entity(
     )
 
 
+def _add_circle_entity(
+    modelspace,
+    center,
+    radius: float,
+    kind: str,
+    crease_style: _CreaseStyleSpec,
+) -> None:
+    """Add one CIRCLE on the layer of ``kind``."""
+    layer, color, linetype = _line_properties(kind, crease_style)
+    modelspace.add_circle(
+        _finite_xy(center),
+        radius,
+        dxfattribs={
+            "layer": layer,
+            "color": color,
+            "linetype": linetype,
+        },
+    )
+
+
 def _add_line_entity(
     modelspace,
     start,
@@ -281,7 +326,8 @@ def _create_connecting_dots(
     on that loop, and the complementary solid segments are returned. Returning
     the source line IDs lets the exporter replace only the boundary lines it
     has successfully reconstructed; cavity, hole-punch, and unrelated side
-    lines are preserved.
+    lines are preserved. Hole punches are circles of their panels, not side
+    lines, so they stay continuous as well.
     """
     if not math.isfinite(dot_length) or dot_length <= 0.0:
         raise ValueError("dot_length must be a positive finite number.")
@@ -290,8 +336,7 @@ def _create_connecting_dots(
 
     points = metadata.get("points", {})
     lines = metadata.get("lines", {})
-    excluded_line_ids = _hole_punch_line_ids(metadata, points)
-    paths = _closed_side_paths(points, lines, excluded_line_ids)
+    paths = _closed_side_paths(points, lines)
     if not paths:
         return [], set()
 
@@ -390,35 +435,9 @@ def _loop_gap_segments(
     ]
 
 
-def _hole_punch_line_ids(metadata: dict, points: dict) -> set[str]:
-    """Return side-line IDs belonging to explicit hole-punch polygons."""
-    hole_point_ids: set[str] = set()
-    for hole in metadata.get("hole_punches", []):
-        hole_id = hole.get("id")
-        if hole_id is None:
-            continue
-        prefix = f"{hole_id}_p"
-        hole_point_ids.update(
-            point_id
-            for point_id in points
-            if str(point_id).startswith(prefix)
-        )
-
-    excluded: set[str] = set()
-    for line_id, line in metadata.get("lines", {}).items():
-        if (
-            line.get("kind", "side") == "side"
-            and line.get("start") in hole_point_ids
-            and line.get("end") in hole_point_ids
-        ):
-            excluded.add(line_id)
-    return excluded
-
-
 def _closed_side_paths(
     points: dict,
     lines: dict,
-    excluded_line_ids: set[str],
 ) -> list[tuple[list[tuple[str, str]], set[str]]]:
     """Trace the bounded faces formed by side-line segments.
 
@@ -432,8 +451,6 @@ def _closed_side_paths(
     side_edges: list[tuple[str, str, str]] = []
 
     for line_id, line in lines.items():
-        if line_id in excluded_line_ids:
-            continue
         if line.get("kind", "side") != "side":
             continue
 

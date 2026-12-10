@@ -9,8 +9,8 @@ You can also run this file directly from an IDE.
 
 from pathlib import Path
 
-from origamicad import Cadder, TwoDDrawer
-from origamicad.patterns.hexagon import draw_hex_loops, solve_kinematics
+from origamicad import Cadder
+from origamicad.patterns.hexagon import fold, hex_loops
 
 
 N_LOOPS = 3
@@ -21,20 +21,17 @@ SIDE_LENGTH = 15.0
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 
 def main() -> None:
-    pattern = TwoDDrawer(unit="mm", point_tol=1e-6)
-    units = draw_hex_loops(
-        pattern,
+    pattern = hex_loops(
         n=N_LOOPS,
         start_point=(0.0, 0.0),
         l=SIDE_LENGTH,
         cavity_loops=CAVITY_LOOPS,
         enable_hole_punch_outer=HOLE_PUNCH_DIAMETER,
     )
-
-    expected_units = 1 + 3 * N_LOOPS * (N_LOOPS - 1)
+    unit_cells = 1 + 3 * N_LOOPS * (N_LOOPS - 1)
     if CAVITY_LOOPS:
-        expected_units -= 1 + 3 * CAVITY_LOOPS * (CAVITY_LOOPS - 1)
-    print(f"Generated {len(units)} unit cells (expected {expected_units}).")
+        unit_cells -= 1 + 3 * CAVITY_LOOPS * (CAVITY_LOOPS - 1)
+    print(f"Generated {unit_cells} unit cells with {pattern.num_surfaces} panels.")
     pattern.print_summary()
     cavity_suffix = f"_cavity{CAVITY_LOOPS}" if CAVITY_LOOPS else ""
     pattern.save_dxf(
@@ -43,12 +40,11 @@ def main() -> None:
     )
     pattern.draw(figsize=(12, 12))
 
-    # model = Cadder.from_drawer(pattern)
-    # solve_kinematics(
-    #     model,
+    # model = fold(
+    #     Cadder.from_drawer(pattern),
     #     final_dihedral=150.0,
     #     tol=1e-10,
-    # )
+    # ).model
 
     # model.draw(
     #     show_surfaces=True,

@@ -9,17 +9,15 @@ You can also run this file directly from an IDE.
 
 from pathlib import Path
 
-from origamicad import Cadder, TwoDDrawer
-from origamicad.patterns.hexagon import build_packaging, solve_kinematics, analyze_kinematics
+from origamicad import Cadder, analyze_kinematics
+from origamicad.patterns.hexagon import fold, hex_rectangle
 
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 
 
 def main() -> None:
-    pattern = TwoDDrawer(unit="mm", point_tol=1e-6)
-    build_packaging(
-        pattern,
+    pattern = hex_rectangle(
         l=15,
         alpha=10,
         beta=10,
@@ -30,22 +28,18 @@ def main() -> None:
         fill_cavity=True
     )
 
-    model = Cadder.from_drawer(pattern)
-
-    # analysis = analyze_kinematics(model)
-    # print(analysis["rank"], analysis["mobility"])
-
-    solve_kinematics(
-        model,
+    model = fold(
+        Cadder.from_drawer(pattern),
         final_dihedral=135.0,
         tol=1e-10,
-        steps=0
-    )
+    ).model
+
+    # analysis = analyze_kinematics(model)
+    # print(analysis.rank, analysis.mobility)
 
     OUTPUT_DIR.mkdir(exist_ok=True)
 
     model.draw(
-        # save_fig=True,
         # save_path=f"{OUTPUT_DIR}/3D_hexagon.png"
     )
 

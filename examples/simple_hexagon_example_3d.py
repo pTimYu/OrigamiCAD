@@ -9,30 +9,20 @@ You can also run this file directly from an IDE.
 
 from pathlib import Path
 
-from origamicad import Cadder, TwoDDrawer
-from origamicad.patterns.hexagon import draw_hex_loops, solve_kinematics
+from origamicad import Cadder
+from origamicad.patterns.hexagon import fold, hex_loops
 from origamicad.io.cad_export import save_cad
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
 
 
 def main() -> None:
-    pattern = TwoDDrawer(unit="mm", point_tol=1e-6)
-    draw_hex_loops(
-        pattern,
-        n=2,
-        start_point=(0, 0),
-        l=15,
-    )
-
-    model = Cadder.from_drawer(pattern)
-
-    solve_kinematics(
-        model,
-        final_dihedral=136.03,
-        steps=4,
+    pattern = hex_loops(n=2, start_point=(0, 0), l=15)
+    model = fold(
+        Cadder.from_drawer(pattern),
+        final_dihedral=80,
         tol=1e-10,
-    )
+    ).model
 
     OUTPUT_DIR.mkdir(exist_ok=True)
 
@@ -40,7 +30,6 @@ def main() -> None:
 
     model.draw(
         figsize=(10, 10),
-        # save_fig=True,
         # save_path=f"{OUTPUT_DIR}/3D_simple_hexagon.png"
     )
 

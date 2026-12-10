@@ -1,25 +1,5 @@
-"""Reusable crease-pattern generators and pattern-specific operations."""
+"""Pattern families: generators and pattern-specific operations.
 
-from .hexagon import (
-    CargoSize,
-    analyze_kinematics,
-    build_packaging,
-    calculate_cargo_height,
-    calculate_cargo_size,
-    iter_local_creases,
-    solve_kinematics,
-    stack_layers,
-    stack_mixed_layers,
-)
-
-__all__ = [
-    "CargoSize",
-    "analyze_kinematics",
-    "build_packaging",
-    "calculate_cargo_height",
-    "calculate_cargo_size",
-    "iter_local_creases",
-    "solve_kinematics",
-    "stack_layers",
-    "stack_mixed_layers",
-]
+Each family is a subpackage, imported by name, for example
+``from origamicad.patterns.hexagon import hex_loops, fold``.
+"""

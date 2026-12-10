@@ -2,9 +2,8 @@
 
 from pathlib import Path
 
-from origamicad import TwoDDrawer
 from origamicad.io import SheetPattern, save_sheet_dxf
-from origamicad.patterns.hexagon import draw_hex_loops
+from origamicad.patterns.hexagon import hex_loops
 
 
 OUTPUT_DIR = Path(__file__).resolve().parent / "output"
@@ -12,11 +11,8 @@ DXF_PATH = OUTPUT_DIR / "mixed_pattern_sheet.dxf"
 
 
 def main() -> None:
-    plain = TwoDDrawer(unit="mm")
-    punched = TwoDDrawer(unit="mm")
-    
-    draw_hex_loops(plain, n=2, l=15)
-    draw_hex_loops(punched, n=2, l=15, enable_hole_punch_outer=2.5)
+    plain = hex_loops(n=2, l=15)
+    punched = hex_loops(n=2, l=15, enable_hole_punch_outer=2.5)
 
     OUTPUT_DIR.mkdir(parents=True, exist_ok=True)
     layout = save_sheet_dxf(

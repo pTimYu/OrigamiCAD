@@ -15,9 +15,14 @@ def _dot(a, b):
     return np.sum(a * b, axis=-1)
 
 
-def _unit_rows(v, name):
+def _unit_rows(v, name, reference):
+    """Rows of ``v`` as unit vectors, and their lengths.
+
+    A row no longer than 1e-12 times its ``reference`` length raises
+    ValueError, so the test does not depend on the unit.
+    """
     length = np.linalg.norm(v, axis=1)
-    if np.any(length < 1e-12):
+    if not np.all(length > 1e-12 * reference):
         raise ValueError(f"{name} has near-zero length.")
     return v / length[:, None], length
 
@@ -26,50 +31,42 @@ def _wrap(angle):
     return (angle + np.pi) % (2.0 * np.pi) - np.pi
 
 
-def _analytic_unit(v):
-    # Unlike np.linalg.norm, this stays differentiable for complex input.
-    length = np.sqrt(_dot(v, v))
-    return v / length[:, None], length
+# When a solve's constraints conflict, the compromise is sought again with
+# panel rigidity held (see _direct.solve_holding_rigid), its rows weighing
+# this many times more than the others: enough that a Gauss-Newton step
+# nearly keeps panels rigid, little enough that the panel strain the step
+# makes at second order does not stall the trust region.
+RIGID_WEIGHT = 100.0
 
 
-def _dihedral_point_gradient(points):
-    """Gradient of the signed dihedral angle for ``(n, 4, 3)`` point sets.
+def holds_panels_rigid(constraint) -> bool:
+    """Whether a constraint is part of panel rigidity, which solves hold exactly.
 
-    The rows are ordered as edge start, edge end, left point, right point.
-    Every operation is complex-differentiable, so a complex step through this
-    function gives the second derivatives to machine precision.
+    These are bar lengths, the flatness of panels with four or more corners,
+    and rigid lines between panels.
     """
-    a, b, c, d = np.moveaxis(points, 1, 0)
-    axis, edge_length = _analytic_unit(b - a)
-    p, q = c - a, d - a
-    along_p, along_q = _dot(p, axis), _dot(q, axis)
-    u, left_length = _analytic_unit(p - along_p[:, None] * axis)
-    v, right_length = _analytic_unit(q - along_q[:, None] * axis)
-    cross = np.cross(u, v)
-    sine, cosine = _dot(axis, cross), _dot(u, v)
-    denominator = (sine**2 + cosine**2)[:, None]
-    gu = (cosine[:, None] * np.cross(v, axis) - sine[:, None] * v) / denominator
-    gv = (cosine[:, None] * np.cross(axis, u) - sine[:, None] * u) / denominator
-    ge = cosine[:, None] * cross / denominator
-    gp_perp = (gu - u * _dot(u, gu)[:, None]) / left_length[:, None]
-    gq_perp = (gv - v * _dot(v, gv)[:, None]) / right_length[:, None]
-    pe, qe = _dot(gp_perp, axis), _dot(gq_perp, axis)
-    gp = gp_perp - axis * pe[:, None]
-    gq = gq_perp - axis * qe[:, None]
-    ge = ge - along_p[:, None] * gp_perp - p * pe[:, None] - along_q[:, None] * gq_perp - q * qe[:, None]
-    edge = (ge - axis * _dot(axis, ge)[:, None]) / edge_length[:, None]
-    return np.concatenate((-(edge + gp + gq), edge, gp, gq), axis=1)
+    if constraint.kind == "bar_length":
+        return True
+    data = constraint.data
+    return constraint.kind == _SIGNED and (
+        "flat_panel" in data or data.get("crease_kind") == "rigid"
+    )
 
 
-def _dihedral_point_hessian(points):
-    """Second derivatives of the signed dihedral angle, shape ``(n, 12, 12)``."""
-    step = 1e-30
-    hessian = np.empty((len(points), 12, 12), dtype=float)
-    for column in range(12):
-        shifted = points.astype(complex)
-        shifted[:, column // 3, column % 3] += 1j * step
-        hessian[:, :, column] = _dihedral_point_gradient(shifted).imag / step
-    return 0.5 * (hessian + hessian.transpose(0, 2, 1))
+def reference_length(model) -> float:
+    """The length that coordinate residuals are measured in.
+
+    It is the mean reference length of the model's bar constraints, else the
+    model's largest extent, else 1. Residuals divided by it, like the
+    relative changes of bar lengths and the radians of dihedral angles, do
+    not depend on the unit or the size of the pattern.
+    """
+    lengths = [c.data["length"] for c in model.constraints.values() if c.kind == "bar_length"]
+    if lengths:
+        return float(np.mean(lengths))
+    xyz = model.coordinates
+    extent = float(np.max(np.ptp(xyz, axis=0))) if len(xyz) else 0.0
+    return extent if extent > 0.0 else 1.0
 
 
 class CompiledConstraints:
@@ -83,19 +80,26 @@ class CompiledConstraints:
 
     Rows follow the order of ``constraints`` (the model's own by default).
     Every constraint kind is evaluated as one array operation per kind.
+    Residuals are dimensionless: a bar's is the relative change of its
+    length, a coordinate residual is divided by :func:`reference_length`,
+    and a dihedral residual is in radians. ``rigid`` marks the rows of panel
+    rigidity (see :func:`holds_panels_rigid`).
     """
 
     def __init__(self, model, constraints=None):
         self.model = model
-        self.point_ids = model.point_ids()
+        self.length = reference_length(model)
+        self.point_ids = model.point_ids
         point_index = {pid: i for i, pid in enumerate(self.point_ids)}
         self.n_vars = 3 * len(self.point_ids)
         # Per kind: (row, point or coordinate indices, target, initial angle).
         records = defaultdict(list)
+        rigid_rows = []
         row = 0
         constraints = model.constraints.values() if constraints is None else constraints
         for constraint in constraints:
             kind, data = constraint.kind, constraint.data
+            first_row = row
             if kind == "fixed_coordinate":
                 column = 3 * point_index[data["point"]] + AXIS_INDEX[data["axis"]]
                 records["fixed"].append((row, [column], data["value"], 0.0))
@@ -125,7 +129,11 @@ class CompiledConstraints:
                 row += 1
             else:
                 raise ValueError(f"Unknown constraint kind '{kind}'.")
+            if holds_panels_rigid(constraint):
+                rigid_rows.extend(range(first_row, row))
         self.n_rows = row
+        self.rigid = np.zeros(row, dtype=bool)
+        self.rigid[rigid_rows] = True
         self.groups = {
             kind: {
                 "rows": np.array([entry[0] for entry in entries], dtype=int),
@@ -140,7 +148,7 @@ class CompiledConstraints:
         self._structure = None
 
     def _coordinates(self, X):
-        X = np.asarray(self.model.get_coordinate_vector() if X is None else X, dtype=float)
+        X = np.asarray(self.model.coordinate_vector if X is None else X, dtype=float)
         if X.ndim != 1 or X.size != self.n_vars:
             raise ValueError(f"Expected a one-dimensional coordinate vector of size {self.n_vars}.")
         if not np.all(np.isfinite(X)):
@@ -160,11 +168,15 @@ class CompiledConstraints:
     def _dihedral_geometry(self, points, group):
         if _SIGNED not in self._geometry:
             a, b, c, d = np.moveaxis(points[group["indices"]], 1, 0)
-            axis, edge_length = _unit_rows(b - a, "dihedral axis")
+            axis, edge_length = _unit_rows(b - a, "dihedral axis", self.length)
             p, q = c - a, d - a
             along_p, along_q = _dot(p, axis), _dot(q, axis)
-            u, left_length = _unit_rows(p - along_p[:, None] * axis, "projected left vector")
-            v, right_length = _unit_rows(q - along_q[:, None] * axis, "projected right vector")
+            u, left_length = _unit_rows(
+                p - along_p[:, None] * axis, "projected left vector", np.linalg.norm(p, axis=1),
+            )
+            v, right_length = _unit_rows(
+                q - along_q[:, None] * axis, "projected right vector", np.linalg.norm(q, axis=1),
+            )
             cross = np.cross(u, v)
             sine, cosine = _dot(axis, cross), _dot(u, v)
             self._geometry[_SIGNED] = (
@@ -185,12 +197,12 @@ class CompiledConstraints:
         for kind, group in self.groups.items():
             indices = group["indices"]
             if kind == "fixed":
-                value = X[indices[:, 0]] - group["target"]
+                value = (X[indices[:, 0]] - group["target"]) / self.length
             elif kind == "horizontal":
-                value = X[indices[:, 1]] - X[indices[:, 0]]
+                value = (X[indices[:, 1]] - X[indices[:, 0]]) / self.length
             elif kind == "bar_length":
                 _, length = self._bar_geometry(points, group)
-                value = length - group["target"]
+                value = (length - group["target"]) / group["target"]
             else:
                 *_, sine, cosine = self._dihedral_geometry(points, group)
                 value = self._dihedral_residual(group, sine, cosine)
@@ -228,14 +240,14 @@ class CompiledConstraints:
         values = np.empty(size, dtype=float)
         for kind, group in self.groups.items():
             if kind == "fixed":
-                block = np.ones(len(group["rows"]))
+                block = np.full(len(group["rows"]), 1.0 / self.length)
             elif kind == "horizontal":
-                block = np.tile([-1.0, 1.0], len(group["rows"]))
+                block = np.tile([-1.0, 1.0], len(group["rows"])) / self.length
             elif kind == "bar_length":
                 delta, length = self._bar_geometry(points, group)
                 if np.any(length == 0.0):
                     raise ValueError("Bar-length Jacobian is undefined for coincident points.")
-                direction = delta / length[:, None]
+                direction = delta / (length * group["target"])[:, None]
                 block = np.concatenate((-direction, direction), axis=1)
             else:
                 block = self._dihedral_gradient(group, points)
@@ -246,54 +258,6 @@ class CompiledConstraints:
         result = csr_matrix((data, indices.copy(), indptr.copy()), shape=(self.n_rows, self.n_vars))
         result.eliminate_zeros()
         return result if sparse else result.toarray()
-
-    def weighted_hessian(self, weights, X=None):
-        """Return the sparse ``sum_i weights[i] * Hessian(residual_i)``.
-
-        ``weights`` holds one value per scalar residual, in row order. This is
-        the geometric stiffness of elastic elements (weights ``k * residual``)
-        and the curvature term of hard constraints (weights = multipliers).
-        Coordinate rows are linear and contribute nothing.
-        """
-        X = self._coordinates(X)
-        points = X.reshape(-1, 3)
-        weights = np.asarray(weights, dtype=float)
-        if weights.shape != (self.n_rows,):
-            raise ValueError(f"Expected {self.n_rows} weights, one per residual row.")
-        offsets = np.arange(3)
-        rows, columns, values = [], [], []
-        for kind, group in self.groups.items():
-            if kind not in {"bar_length", _SIGNED}:
-                continue
-            weight = weights[group["rows"]]
-            active = np.flatnonzero(weight)
-            if not active.size:
-                continue
-            indices = group["indices"][active]
-            dofs = (3 * indices[:, :, None] + offsets).reshape(len(indices), -1)
-            if kind == "bar_length":
-                delta, length = self._bar_geometry(points, group)
-                delta, length = delta[active], length[active]
-                if np.any(length == 0.0):
-                    raise ValueError("Bar-length Hessian is undefined for coincident points.")
-                direction = delta / length[:, None]
-                block = (
-                    np.eye(3) - direction[:, :, None] * direction[:, None, :]
-                ) / length[:, None, None]
-                blocks = np.block([[block, -block], [-block, block]])
-            else:
-                blocks = _dihedral_point_hessian(points[indices])
-            blocks = blocks * weight[active][:, None, None]
-            size = dofs.shape[1]
-            rows.append(np.repeat(dofs, size, axis=1).ravel())
-            columns.append(np.tile(dofs, (1, size)).ravel())
-            values.append(blocks.ravel())
-        if not rows:
-            return csr_matrix((self.n_vars, self.n_vars))
-        return csr_matrix(
-            (np.concatenate(values), (np.concatenate(rows), np.concatenate(columns))),
-            shape=(self.n_vars, self.n_vars),
-        )
 
     def _dihedral_gradient(self, group, points):
         (axis, edge_length, p, q, along_p, along_q, u, v,

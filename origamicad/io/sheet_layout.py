@@ -7,12 +7,12 @@ from collections.abc import Callable, Sequence
 from dataclasses import dataclass, field
 import math
 from pathlib import Path
-from typing import TYPE_CHECKING
 
-from shapely.geometry import LineString, MultiPolygon, Polygon
+from shapely.geometry import LineString, MultiPolygon, Point, Polygon
 from shapely.ops import polygonize, unary_union
 
 from .._validation import finite, integer
+from ..core.two_d_drawer import TwoDDrawer
 from ._shared_cuts import chain_segments, merge_shared_cuts, remove_gaps
 from ._sheet_packing import pack_sheet
 from ._units import mm_per_unit
@@ -20,6 +20,7 @@ from .dxf_export import (
     _CONNECTING_DOT_COVERAGE,
     _CONNECTING_DOT_LENGTH_MM,
     CreaseStyle,
+    _add_circle_entity,
     _add_line_entities,
     _add_line_entity,
     _add_polyline_entity,
@@ -28,10 +29,8 @@ from .dxf_export import (
     _loop_gap_segments,
     _new_document,
     _parse_crease_style,
+    hole_circles,
 )
-
-if TYPE_CHECKING:
-    from ..core.two_d_drawer import TwoDDrawer
 
 
 _DEFAULT_ROTATIONS = (0.0, 90.0, 180.0, 270.0)
@@ -82,6 +81,8 @@ class _PatternGeometry:
     outline: Polygon | MultiPolygon
     segments: tuple[tuple[str, _Segment], ...]
     quantity: int | None
+    # Hole punches as (center, radius), cut as circles.
+    circles: tuple[tuple[_Point, float], ...] = ()
 
 
 @dataclass(frozen=True)
@@ -167,6 +168,7 @@ class SheetLayout:
         if include_rigid:
             included_kinds.add("rigid")
         cuts: list[_Segment] = []
+        circles: list[tuple[_Point, float]] = []
         marks: list[tuple[str, _Segment]] = []
         gaps: list[_Segment] = []
         outline_gaps: dict[str, list[_Segment]] = {}
@@ -183,6 +185,7 @@ class SheetLayout:
                     if placement.flipped:
                         kind = _FLIPPED_KIND.get(kind, kind)
                     marks.append((kind, segment))
+            circles.extend((transform(center), radius) for center, radius in pattern.circles)
             if connecting_dots:
                 if placement.name not in outline_gaps:
                     outline_gaps[placement.name] = _outline_gaps(pattern.outline)
@@ -211,6 +214,8 @@ class SheetLayout:
         else:
             for start, end in cuts:
                 _add_line_entity(modelspace, start, end, "side", crease_spec)
+        for center, radius in circles:
+            _add_circle_entity(modelspace, center, radius, "side", crease_spec)
         for kind, (start, end) in marks:
             _add_line_entities(modelspace, start, end, kind, crease_spec)
         if include_sheet_outline:
@@ -386,7 +391,10 @@ def _prepare_pattern(request: SheetPattern) -> _PatternGeometry:
     if quantity is not None:
         quantity = integer(f"quantity for {request.name!r}", quantity, minimum=0)
     metadata = request.pattern
-    if not isinstance(metadata, dict):
+    if isinstance(metadata, TwoDDrawer):
+        # The geometry alone: attrs need not be JSON data to be cut.
+        metadata = metadata._data(attrs=False)
+    elif not isinstance(metadata, dict):
         metadata = metadata.to_dict()
     scale = mm_per_unit(metadata.get("metadata", {}).get("unit", "mm"))
     points = {}
@@ -423,5 +431,12 @@ def _prepare_pattern(request: SheetPattern) -> _PatternGeometry:
     for _, segment in segments:
         if not coverage.covers(LineString(segment)):
             raise ValueError(f"Pattern {request.name!r} has lines outside its closed side contours.")
+    circles = tuple(
+        ((center[0] * scale, center[1] * scale), radius * scale)
+        for center, radius in hole_circles(metadata)
+    )
+    for center, radius in circles:
+        if not coverage.covers(Point(center).buffer(radius)):
+            raise ValueError(f"Pattern {request.name!r} has a hole outside its closed side contours.")
 
-    return _PatternGeometry(outline, tuple(segments), quantity)
+    return _PatternGeometry(outline, tuple(segments), quantity, circles)

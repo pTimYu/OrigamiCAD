@@ -10,17 +10,22 @@ from __future__ import annotations
 
 from collections import Counter
 from datetime import datetime, timezone
-import json
 from pathlib import Path
 import re
-from typing import Any, Iterable
+from typing import Iterable
 
 import numpy as np
 
+from .._json import json_ready, write_json
 from .._validation import finite
+from ..core.holes import polygon_normal
+from ..core.triangulation import panel_triangles
 from ._units import length_unit, mm_per_unit
 
-HoleLoopGeometry = tuple[tuple[str, ...], np.ndarray]
+# A hole's outline: the keys of its corners and their coordinates. Corners
+# of panels are keyed by point ID; corners of hole outlines, which are not
+# points, by (panel ID, "hole", hole index, corner index).
+HoleLoopGeometry = tuple[tuple, np.ndarray]
 PanelGeometry = tuple[
     str,
     tuple[str, ...],
@@ -31,16 +36,34 @@ _STEP_LENGTH_TOLERANCE = 1e-7
 
 
 def model_to_dict(model) -> dict:
-    """Return the current 3D configuration as JSON-compatible metadata."""
+    """Return the current 3D configuration as JSON-compatible metadata.
+
+    The dictionary is new data. ``flat_points`` holds the points' places
+    in the flat pattern, and ``attrs``, when there are any, follows the JSON
+    rules of :meth:`TwoDDrawer.to_dict`: values JSON cannot hold raise
+    TypeError, and coordinates that are not finite, and anything
+    :meth:`Cadder.from_3d_metadata` would refuse raise ValueError, so the
+    data can always be read back.
+    """
+    from ..core.two_d_drawer import MODEL_FORMAT, _check_loadable
+
+    coordinates = model.coordinates
+    finite_rows = np.isfinite(coordinates).all(axis=1)
+    if not finite_rows.all():
+        index = int(np.argmin(finite_rows))
+        raise ValueError(
+            f"Point '{model.point_ids[index]}' has the coordinates "
+            f"{tuple(coordinates[index])}; JSON data needs finite numbers."
+        )
     data = {
         "metadata": {
-            "format": "OrigamiCAD 3D",
+            "format": MODEL_FORMAT,
             "dimension": 3,
             "unit": model.unit,
         },
         "points": {
-            pid: [float(point.x), float(point.y), float(point.z)]
-            for pid, point in model.points.items()
+            pid: [float(x), float(y), float(z)]
+            for pid, (x, y, z) in zip(model.point_ids, coordinates)
         },
         "lines": {},
         "surfaces": {},
@@ -58,23 +81,32 @@ def model_to_dict(model) -> dict:
         data["surfaces"][surface_id] = {
             "vertices": model._surface_vertices(surface_id),
         }
+        holes = model._hole_records(surface_id)
+        if holes:
+            data["surfaces"][surface_id]["holes"] = holes
 
-    if model.hex_units:
-        data["hex_units"] = _json_ready(model.hex_units)
-        data["hex_creases"] = _json_ready(model.hex_creases)
-    if getattr(model, "surface_holes", None):
-        data["surface_holes"] = _json_ready(model.surface_holes)
+    flat = {
+        pid: [float(x), float(y)] for pid, (x, y) in model.flat_points.items()
+        if pid in model.points
+    }
+    if flat:
+        data["flat_points"] = flat
+    if model.layers:
+        data["layers"] = [list(layer) for layer in model.layers]
+    if model.attrs:
+        data["attrs"] = json_ready(model.attrs, "attrs")
 
+    _check_loadable(data)
     return data
 
 
 def save_json(model, filename: str | Path) -> Path:
-    """Write the current 3D metadata to JSON."""
-    path = Path(filename)
-    with path.open("w", encoding="utf-8") as file:
-        json.dump(model_to_dict(model), file, indent=2)
-        file.write("\n")
-    return path
+    """Write the current 3D metadata to JSON.
+
+    Anything :func:`model_to_dict` refuses raises before the file is
+    written, so an existing file is left as it was.
+    """
+    return write_json(model_to_dict(model), filename)
 
 
 def save_stl(
@@ -83,30 +115,30 @@ def save_stl(
     thickness: float = 0.0,
     solid_name: str = "OrigamiCAD",
 ) -> Path:
-    """Write an ASCII STL surface mesh or a collection of solid panels."""
+    """Write an ASCII STL surface mesh or a collection of solid panels.
+
+    Panels may be concave, and hole punches stay open, with walls around
+    them in thick panels. The whole file is made first, so a panel that
+    cannot be meshed raises and leaves an existing file as it was.
+    """
     path = Path(filename)
     name = _safe_name(solid_name)
-    triangles = _mesh_triangles(model, thickness)
-
-    with path.open("w", encoding="ascii", newline="\n") as file:
-        file.write(f"solid {name}\n")
-        for triangle in triangles:
-            normal = _triangle_normal(triangle)
-            file.write(
-                "  facet normal "
-                f"{_number(normal[0])} {_number(normal[1])} {_number(normal[2])}\n"
-            )
-            file.write("    outer loop\n")
-            for vertex in triangle:
-                file.write(
-                    "      vertex "
-                    f"{_number(vertex[0])} "
-                    f"{_number(vertex[1])} "
-                    f"{_number(vertex[2])}\n"
-                )
-            file.write("    endloop\n  endfacet\n")
-        file.write(f"endsolid {name}\n")
-
+    lines = [f"solid {name}"]
+    for triangle in _mesh_triangles(model, thickness):
+        normal = polygon_normal(triangle, "STL triangle")
+        lines.append(
+            "  facet normal "
+            f"{_number(normal[0])} {_number(normal[1])} {_number(normal[2])}"
+        )
+        lines.append("    outer loop")
+        lines.extend(
+            "      vertex "
+            f"{_number(vertex[0])} {_number(vertex[1])} {_number(vertex[2])}"
+            for vertex in triangle
+        )
+        lines.append("    endloop\n  endfacet")
+    lines.append(f"endsolid {name}")
+    path.write_text("\n".join(lines) + "\n", encoding="ascii", newline="\n")
     return path
 
 
@@ -122,12 +154,13 @@ def save_step(
 
     By default, zero-thickness exports join panels with shared model edges
     into surface shells and merge adjacent coplanar panels into single faces.
-    Set ``separate_layer_parts=True`` for a stacked model whose surface IDs
-    use the ``layer_<index>::<surface_id>`` convention.  The resulting STEP
-    file contains one product definition per layer, with individual panel
-    faces, allowing Abaqus/CAE to import the layers as separate parts.
-    Hole punches in ``model.surface_holes`` become inner face boundaries
-    for zero-thickness surfaces.
+    Set ``separate_layer_parts=True`` for a stacked model: the STEP file
+    then contains one product definition per layer of ``model.layers``,
+    with individual panel faces, so that Abaqus/CAE imports the layers as
+    separate parts. A stacked model saved before it kept its layers names
+    its panels and points ``layer_<index>::<id>`` instead.
+    Hole punches become inner face boundaries of zero-thickness surfaces,
+    polygons with 32 corners on each hole's circle.
     """
     thickness = finite("thickness", thickness, nonnegative=True)
     if separate_layer_parts and thickness != 0.0:
@@ -266,10 +299,11 @@ def save_cad(
     *,
     separate_layer_parts: bool = False,
 ) -> Path:
-    """Select JSON, STL, STEP, or ACIS SAT export by the filename extension.
+    """Select JSON, FOLD, OBJ, STL, STEP, or ACIS SAT export by the filename extension.
 
-    ``separate_layer_parts`` is available only for STEP output. SAT output
-    is always one zero-thickness sheet; see :func:`save_sat`.
+    ``separate_layer_parts`` is available only for STEP output. FOLD, OBJ,
+    and SAT output are zero-thickness sheets; see :func:`save_fold`,
+    :func:`save_obj`, and :func:`save_sat`.
     """
     path = Path(filename)
     extension = path.suffix.lower()
@@ -279,6 +313,18 @@ def save_cad(
         )
     if extension == ".json":
         return save_json(model, path)
+    if extension == ".fold":
+        if finite("thickness", thickness, nonnegative=True) != 0.0:
+            raise ValueError("FOLD export writes a zero-thickness sheet; use thickness=0.")
+        from .fold_export import save_fold
+
+        return save_fold(model, path)
+    if extension == ".obj":
+        if finite("thickness", thickness, nonnegative=True) != 0.0:
+            raise ValueError("OBJ export writes a zero-thickness sheet; use thickness=0.")
+        from .obj_export import save_obj
+
+        return save_obj(model, path)
     if extension == ".stl":
         return save_stl(model, path, thickness=thickness)
     if extension in {".step", ".stp"}:
@@ -292,13 +338,12 @@ def save_cad(
         if finite("thickness", thickness, nonnegative=True) != 0.0:
             raise ValueError("SAT export writes a zero-thickness sheet; use thickness=0.")
         return save_sat(model, path)
-    raise ValueError("Output extension must be .json, .stl, .step, .stp, or .sat.")
+    raise ValueError("Output extension must be .json, .fold, .obj, .stl, .step, .stp, or .sat.")
 
 
 def _panel_geometry(
     model,
 ) -> Iterable[PanelGeometry]:
-    surface_holes = getattr(model, "surface_holes", {})
     for surface_id in model.surfaces:
         point_ids = tuple(model._surface_vertices(surface_id))
         if len(point_ids) < 3:
@@ -307,32 +352,47 @@ def _panel_geometry(
             [model.point_array(point_id) for point_id in point_ids],
             dtype=float,
         )
-        hole_loops = []
-        for loop in surface_holes.get(surface_id, []):
-            hole_point_ids = tuple(loop)
-            if len(hole_point_ids) < 3:
-                raise ValueError(
-                    f"Hole in surface '{surface_id}' has fewer than 3 vertices."
-                )
-            hole_loops.append(
-                (
-                    hole_point_ids,
-                    np.array(
-                        [
-                            model.point_array(point_id)
-                            for point_id in hole_point_ids
-                        ],
-                        dtype=float,
-                    ),
-                )
+        hole_loops = [
+            (
+                tuple((surface_id, "hole", index, corner) for corner in range(len(ring))),
+                ring,
             )
+            for index, ring in enumerate(model._hole_outlines(surface_id))
+        ]
         yield surface_id, point_ids, polygon, hole_loops
 
 
 def _layer_part_groups(
     model,
 ) -> list[tuple[str, list[PanelGeometry]]]:
-    """Group stacked panel polygons into zero-based, contiguous layer parts."""
+    """Group stacked panel polygons into one part per layer.
+
+    The layers are ``model.layers``. Panel faces are named without their
+    ``layer_<index>::`` prefix.
+    """
+    layers = getattr(model, "layers", None)
+    if layers:
+        panels = {geometry[0]: geometry for geometry in _panel_geometry(model)}
+        listed = [surface_id for layer in layers for surface_id in layer]
+        if len(listed) != len(set(listed)) or set(listed) != set(panels):
+            raise ValueError(
+                "separate_layer_parts requires every panel in exactly one of model.layers."
+            )
+        groups = []
+        for index, layer in enumerate(layers):
+            prefix = f"layer_{index}::"
+            groups.append((f"Layer_{index + 1}", [
+                (surface_id.removeprefix(prefix), *panels[surface_id][1:])
+                for surface_id in layer
+            ]))
+        return groups
+    return _layer_part_groups_by_name(model)
+
+
+def _layer_part_groups_by_name(
+    model,
+) -> list[tuple[str, list[PanelGeometry]]]:
+    """Group stacked panel polygons by their ``layer_<index>::`` names."""
     groups: dict[int, list[PanelGeometry]] = {}
     layer_pattern = re.compile(r"^layer_(\d+)::(.+)$")
 
@@ -346,16 +406,11 @@ def _layer_part_groups(
             )
         layer_index = int(match.group(1))
 
-        boundary_points = [("Surface", point_id) for point_id in point_ids] + [
-            ("Hole in", point_id)
-            for hole_point_ids, _ in hole_loops
-            for point_id in hole_point_ids
-        ]
-        for owner, point_id in boundary_points:
+        for point_id in point_ids:
             point_match = layer_pattern.fullmatch(point_id)
             if point_match is None or int(point_match.group(1)) != layer_index:
                 raise ValueError(
-                    f"{owner} {surface_id!r} references point {point_id!r} "
+                    f"Surface {surface_id!r} references point {point_id!r} "
                     "outside its layer."
                 )
 
@@ -444,7 +499,7 @@ def _step_panel_representation(
     solids = []
     half = 0.5 * thickness
     for surface_id, _, polygon, _ in panels:
-        normal = _polygon_normal(polygon)
+        normal = polygon_normal(polygon)
         top = polygon + half * normal
         bottom = polygon - half * normal
         coordinates = np.vstack((top, bottom))
@@ -623,7 +678,7 @@ def _shell_geometry(
         face_names.append(surface_id)
 
         inner_indices = []
-        normal = _polygon_normal(polygon)
+        normal = polygon_normal(polygon)
         for hole_point_ids, hole_polygon in hole_loops:
             if len(hole_point_ids) != len(hole_polygon):
                 raise ValueError(
@@ -635,14 +690,36 @@ def _shell_geometry(
                     f"Hole in {surface_id!r} is not coplanar with its panel."
                 )
 
-            if float(np.dot(_polygon_normal(hole_polygon), normal)) < 0.0:
+            if float(np.dot(polygon_normal(hole_polygon), normal)) < 0.0:
                 hole_point_ids = tuple(reversed(hole_point_ids))
                 hole_polygon = hole_polygon[::-1]
 
             inner_indices.append(shared_indices(hole_point_ids, hole_polygon))
+        if hole_loops:
+            _check_face_holes(surface_id, polygon, [loop for _, loop in hole_loops], normal)
         face_inner_indices.append(inner_indices)
 
     return np.array(coordinates), face_indices, face_names, face_inner_indices
+
+
+def _check_face_holes(surface_id, polygon, holes, normal) -> None:
+    """Refuse holes that are not inside their panel, apart from each other."""
+    from shapely.geometry import Polygon
+    from shapely.validation import explain_validity
+
+    # Project onto the panel's plane.
+    u_axis = polygon[1] - polygon[0]
+    u_axis = u_axis / np.linalg.norm(u_axis)
+    basis = np.column_stack((u_axis, np.cross(normal, u_axis)))
+    face = Polygon(
+        (polygon - polygon[0]) @ basis,
+        [(hole - polygon[0]) @ basis for hole in holes],
+    )
+    if not face.is_valid:
+        raise ValueError(
+            f"The holes of panel {surface_id!r} must lie inside it and apart "
+            f"from each other ({explain_validity(face)})."
+        )
 
 
 def _merge_coplanar_faces(
@@ -670,7 +747,7 @@ def _merge_coplanar_faces(
             neighbors[first].append(second)
             neighbors[second].append(first)
 
-    normals = [_polygon_normal(coordinates[loop]) for loop in face_indices]
+    normals = [polygon_normal(coordinates[loop]) for loop in face_indices]
     all_vertices = [
         coordinates[outer + [vertex for loop in holes for vertex in loop]]
         for outer, holes in zip(face_indices, face_inner_indices)
@@ -720,7 +797,7 @@ def _merge_coplanar_faces(
         # The STEP writer derives the merged face's plane from its outer loop.
         polygon = coordinates[boundary[0]]
         try:
-            merged_normal = _polygon_normal(polygon)
+            merged_normal = polygon_normal(polygon)
         except ValueError:
             continue
         if any(
@@ -822,72 +899,28 @@ def _mesh_triangles(model, thickness: float) -> list[np.ndarray]:
     thickness = finite("thickness", thickness, nonnegative=True)
     triangles = []
 
-    for _, _, polygon, _ in _panel_geometry(model):
+    for surface_id, _, polygon, hole_loops in _panel_geometry(model):
+        rings = [ring for _, ring in hole_loops]
+        faces = panel_triangles(surface_id, polygon, rings)
         if thickness == 0.0:
-            triangles.extend(_triangulate_fan(polygon))
+            triangles.extend(faces)
             continue
 
-        normal = _polygon_normal(polygon)
+        normal = polygon_normal(polygon)
         half = 0.5 * thickness
-        top = polygon + half * normal
-        bottom = polygon - half * normal
-        triangles.extend(_triangulate_fan(top))
-        triangles.extend(
-            triangle[[0, 2, 1]]
-            for triangle in _triangulate_fan(bottom)
-        )
-
-        for index in range(len(polygon)):
-            next_index = (index + 1) % len(polygon)
-            triangles.append(
-                np.array(
-                    [bottom[index], bottom[next_index], top[next_index]]
-                )
-            )
-            triangles.append(
-                np.array([bottom[index], top[next_index], top[index]])
-            )
+        triangles.extend(faces + half * normal)
+        triangles.extend((faces - half * normal)[:, [0, 2, 1]])
+        # The outline turns counterclockwise about the normal and the walls
+        # face away from the material; around a hole that is into the hole,
+        # so its ring is walked the other way.
+        for loop in (polygon, *(ring[::-1] for ring in rings)):
+            top, bottom = loop + half * normal, loop - half * normal
+            for index in range(len(loop)):
+                following = (index + 1) % len(loop)
+                triangles.append(np.array([bottom[index], bottom[following], top[following]]))
+                triangles.append(np.array([bottom[index], top[following], top[index]]))
 
     return triangles
-
-
-def _triangulate_fan(polygon: np.ndarray) -> list[np.ndarray]:
-    """Triangulate a convex panel while preserving its vertex orientation."""
-    return [
-        np.array([polygon[0], polygon[index], polygon[index + 1]])
-        for index in range(1, len(polygon) - 1)
-    ]
-
-
-def _polygon_normal(polygon: np.ndarray) -> np.ndarray:
-    normal = np.zeros(3, dtype=float)
-    for index, point in enumerate(polygon):
-        next_point = polygon[(index + 1) % len(polygon)]
-        normal += np.cross(point, next_point)
-    magnitude = float(np.linalg.norm(normal))
-    if magnitude < 1e-12:
-        raise ValueError("Cannot export a degenerate panel with zero area.")
-    return normal / magnitude
-
-
-def _triangle_normal(triangle: np.ndarray) -> np.ndarray:
-    normal = np.cross(triangle[1] - triangle[0], triangle[2] - triangle[0])
-    magnitude = float(np.linalg.norm(normal))
-    if magnitude < 1e-12:
-        raise ValueError("Cannot export a degenerate triangle with zero area.")
-    return normal / magnitude
-
-
-def _json_ready(value: Any) -> Any:
-    if isinstance(value, dict):
-        return {str(key): _json_ready(item) for key, item in value.items()}
-    if isinstance(value, (list, tuple)):
-        return [_json_ready(item) for item in value]
-    if isinstance(value, np.ndarray):
-        return [_json_ready(item) for item in value.tolist()]
-    if isinstance(value, np.generic):
-        return value.item()
-    return value
 
 
 def _safe_name(name: str) -> str:
@@ -897,9 +930,7 @@ def _safe_name(name: str) -> str:
 
 def _number(value: float) -> str:
     value = float(value)
-    if abs(value) < 5e-15:
-        value = 0.0
-    return f"{value:.15g}"
+    return "0" if value == 0.0 else repr(value).removesuffix(".0")
 
 
 def _step_number(value: float) -> str:
@@ -971,7 +1002,7 @@ class _StepFile:
     def direction(self, vector) -> str:
         vector = np.asarray(vector, dtype=float)
         magnitude = float(np.linalg.norm(vector))
-        if magnitude < 1e-12:
+        if not magnitude > 0.0:
             raise ValueError("Cannot create STEP geometry from a zero-length edge.")
         values = ",".join(_step_number(value) for value in vector / magnitude)
         return self.add(f"DIRECTION('',({values}))")
@@ -1049,7 +1080,7 @@ class _StepFile:
             face_names,
         ):
             polygon = coordinates[indices]
-            normal = _polygon_normal(polygon)
+            normal = polygon_normal(polygon)
             reference = polygon[1] - polygon[0]
             axis = self.add(
                 "AXIS2_PLACEMENT_3D("
